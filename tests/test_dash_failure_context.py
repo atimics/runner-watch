@@ -47,6 +47,7 @@ def test_truncated_empty_output_is_incomplete_and_retains_usage(monkeypatch):
     assert result["research"]["outcome"] == "incomplete"
     assert result["research"]["stop_reason"] == "response_truncated"
     assert result["research"]["model_calls"][0] == {
+        "model": "test-model",
         "finish_reason": "length",
         "content_chars": 0,
         "tool_calls": 0,

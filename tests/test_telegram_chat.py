@@ -735,7 +735,7 @@ def test_exhausted_chat_errors_are_terminal(wired):
     assert row["last_error"] == "RuntimeError"
 
 
-def test_a_full_analysis_reaches_the_followup_history(wired):
+def test_group_followup_history_only_contains_the_short_reply(wired):
     from runner_web import main as web_main
 
     text = "My take: the move needs stronger volume. " * 35
@@ -748,7 +748,12 @@ def test_a_full_analysis_reaches_the_followup_history(wired):
     assert result["replied"] == 1
     with connection() as database:
         transcript = chat.recent_transcript(database, CHAT, before_update_id=2)
-    assert transcript[-1]["said"] == text
+    assert (
+        transcript[-1]["said"]
+        == "My take: the move needs stronger volume. ".strip()
+        + " My take: the move needs stronger volume."
+    )
+    assert "breakout" not in transcript[-1]["said"]
 
 
 def test_every_mention_in_one_backlog_gets_an_answer(wired):
