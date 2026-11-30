@@ -12304,7 +12304,9 @@ def _stock_snapshot_risk(item, issuer, market_risk, risk_filing, catalyst, previ
 
 
 def collect_shared_stock_assessments(tickers: list[str], at: datetime) -> dict[str, Any]:
+    from runner_watch.market_data import _last_print
     from runner_watch.scanner import analyze_ticker, build_daily_profile
+    from runner_web.quotes import _previous_session_close
 
     provider = recording_market_data(batch_size=len(tickers), timeout=10)
     try:
@@ -12314,8 +12316,20 @@ def collect_shared_stock_assessments(tickers: list[str], at: datetime) -> dict[s
         provider.close()
     items = {}
     for ticker in daily.keys() & intraday.keys():
-        profile = build_daily_profile(ticker, daily[ticker], at)
-        if profile and (item := analyze_ticker(ticker, profile, intraday[ticker], at)):
+        frame = intraday[ticker]
+        index = pd.DatetimeIndex(frame.index)
+        if index.tz is None:
+            index = index.tz_localize(EASTERN)
+        frame = frame.loc[index <= at]
+        last = _last_print(frame)
+        if last is None:
+            continue
+        prior = _previous_session_close(last[0].astimezone(EASTERN).date())
+        history = daily[ticker]
+        if prior is None or prior[0] not in pd.DatetimeIndex(history.index).date:
+            continue
+        profile = build_daily_profile(ticker, history, last[0])
+        if profile and (item := analyze_ticker(ticker, profile, frame, at)):
             items[ticker] = item
     if not items:
         return {}

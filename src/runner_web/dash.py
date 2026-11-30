@@ -1315,7 +1315,7 @@ def _sports_lean_record(database: Any, current: datetime, league: str | None) ->
                 else None
             )
             if profit is None:
-                excluded[receipt["price_status"]] += 1
+                excluded["stale_bookmaker_offer" if offer else receipt["price_status"]] += 1
             else:
                 portfolio[result] += 1
                 units += profit if result == "win" else -1.0 if result == "loss" else 0.0
@@ -1562,7 +1562,8 @@ def coin_detail(query: str, *, at: datetime | None = None) -> dict[str, Any]:
     by_address = next((row for row in rows if row.get("token_address") == wanted), None)
     is_address = looks_like_address(wanted)
     # A saved coin can leave the board. Search still queues it for another quote.
-    requested = bool(is_address and request_memecoin(wanted, source="dash", at=at))
+    queued = bool(is_address and request_memecoin(wanted, source="dash", at=at))
+    requested = queued and by_address is None
     coin_id = (
         by_address["id"]
         if by_address

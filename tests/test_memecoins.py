@@ -498,13 +498,16 @@ def test_pulse_uses_fresh_quotes_with_known_change_and_volume(market_db):
     pulse = memecoins.memecoin_market(view="pulse", at=AT)
     radar = memecoins.memecoin_market(view="radar", at=AT)
 
-    assert [row["id"] for row in pulse["rows"]] == ["fresh", "zero"]
+    assert [row["id"] for row in pulse["rows"]] == ["fresh"]
     assert pulse["view"] == "pulse"
-    assert pulse["visible_count"] == 2
+    assert pulse["visible_count"] == 1
     assert pulse["total"] == radar["total"] == 7
     assert pulse["status"] == "ok"
     assert radar["view"] == "radar"
     assert radar["visible_count"] == len(radar["rows"]) == 7
+    zero = next(row for row in radar["rows"] if row["id"] == "zero")
+    assert zero["trade_sampling_status"] == "insufficient_trades"
+    assert zero["change_24h"] is None
     assert memecoins.memecoin_market(at=AT) == radar
     assert memecoins.memecoin_market(view="unknown", at=AT) == radar
 
@@ -512,7 +515,7 @@ def test_pulse_uses_fresh_quotes_with_known_change_and_volume(market_db):
 def test_pulse_search_and_sort_run_before_the_twenty_quote_limit(market_db):
     seed(
         [
-            coin(f"coin-{index:02}", total_volume=index, price_change_percentage_24h=index)
+            coin(f"coin-{index:02}", total_volume=index + 1, price_change_percentage_24h=index + 1)
             for index in range(30)
         ]
     )

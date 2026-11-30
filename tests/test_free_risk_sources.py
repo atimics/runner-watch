@@ -120,6 +120,7 @@ def test_free_official_sources_are_private_opt_in_pilots() -> None:
             "company_facts",
             "filing_index",
             "filing_document",
+            "corporate_actions",
             "document",
         }
     ]

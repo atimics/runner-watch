@@ -718,6 +718,15 @@ def test_lookup_keeps_the_quote_fields_together_and_updates_age_text(monkeypatch
     assert looked["risks"] == ["quote is about 605m old", "Thin float"]
     assert looked["assessment_as_of"] == current["captured_at"]
     assert current["risks"][0] == "quote is about 187m old"
+    from runner_web.dash_research import render_quote_tags
+
+    annotated, missing = render_quote_tags("[move:OCGN]", {"ticker:OCGN": looked})
+    if change is None:
+        assert missing == ["OCGN"]
+    else:
+        assert not missing
+        assert "+14.05%" in annotated and "stale historical" in annotated
+        assert "2026-11-05 21:00 UTC" in annotated
 
 
 def test_off_board_share_class_resolves_from_quote_store_and_compares_second_feed(monkeypatch):
@@ -728,6 +737,17 @@ def test_off_board_share_class_resolves_from_quote_store_and_compares_second_fee
     monkeypatch.setattr(telegram_chat, "_utc", lambda: NOW)
     monkeypatch.setattr(quotes, "_utc", lambda at=None: at or NOW)
     with connection() as database:
+        old_scan = (NOW - timedelta(hours=2)).isoformat()
+        database.execute(
+            """
+            INSERT INTO scan_runs(
+                id,mode,label,feature_schema_version,requested_symbols,liquid_symbols,
+                scanned_symbols,candidate_rows,failed_symbols_json,warnings_json,
+                started_at,finished_at,captured_at
+            ) VALUES('stale-board','penny','test','test',1,1,1,1,'[]','[]',?,?,?)
+            """,
+            (old_scan, old_scan, old_scan),
+        )
         quotes._save_quote(
             database,
             "BRK-B",
@@ -755,6 +775,8 @@ def test_off_board_share_class_resolves_from_quote_store_and_compares_second_fee
     assert row["price_source"] == "yahoo" and row["quote_confidence"] == "corroborated"
     assert row["quote_day_dollar_volume_estimate_usd"] == 5214000
     assert row["change_pct"] == 0.27
+    assert row["board_freshness"]["as_of"] == old_scan
+    assert row["quote_reconciliation"] == "Scanner board stale; ticker quote fresh."
     tagged, missing = render_quote_tags("[quote:BRK.B]", {"ticker:BRK-B": row})
     assert not missing
     assert "$BRK-B $521.4" in tagged and "yahoo · fresh · corroborated" in tagged
