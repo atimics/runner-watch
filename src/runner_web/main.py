@@ -2288,7 +2288,18 @@ def run_telegram_chat(generate: Any = None, at: datetime | None = None) -> dict[
                 from runner_web.dash_intake import ingest_message
 
                 message = ingest_message(message, at=now)
-            if message.coin_lookups and (
+            if message.wallet_subjects and message.addressed and not message.sender_is_bot:
+                from runner_web.solana_wallet_lookup import wallet_reply
+
+                detailed = telegram_verbose_chat_requested(message)
+                decision = {
+                    "action": "reply",
+                    "text": "\n\n".join(
+                        wallet_reply(address, message.text, detailed=detailed, at=now)
+                        for address in message.wallet_subjects[: 2 if detailed else 1]
+                    ),
+                }
+            elif message.coin_lookups and (
                 message.forwarded
                 or message.sender_is_bot
                 or message.text in message.addresses
@@ -2632,7 +2643,7 @@ def _decide_telegram_turn(message: Any, transcript: list[dict[str, Any]]) -> dic
         with connection() as database:
             tickers = telegram_resolve_tickers(database, message.text)
             context_tickers = telegram_conversation_tickers(message, database)
-        addresses = telegram_reply_addresses(message.text)
+        addresses = [] if message.wallet_subjects else telegram_reply_addresses(message.text)
         budget = dash_budget(at=now)
         state = dash_turn_state(
             speaker=message.user_name,
@@ -2647,6 +2658,8 @@ def _decide_telegram_turn(message: Any, transcript: list[dict[str, Any]]) -> dic
             addresses=addresses,
         )
         state["conversation_tickers"] = context_tickers
+        if message.wallet_subjects:
+            state["solana_subjects"] = list(message.wallet_subjects)
         decision = _dash_decide(state, DASH_TURN_QUESTIONS)
         plan = dash_choose_turn(
             decision.answers,

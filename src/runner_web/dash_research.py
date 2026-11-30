@@ -144,6 +144,13 @@ def canonical_node(value: Any) -> str:
         return "ticker:" + symbol
     if kind == "coin" and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", subject):
         return "coin:" + subject
+    if kind in {"solana", "wallet"}:
+        from runner_web.helius_discovery import _address
+
+        try:
+            return kind + ":" + _address(subject)
+        except ValueError:
+            return ""
     if kind in {"sector", "sports", "report"} and 0 < len(subject) <= 80:
         return kind + ":" + subject.lower()
     if kind == "board" and re.fullmatch(r"[1-9][0-9]{0,3}", subject):

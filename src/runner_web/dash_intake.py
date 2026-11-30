@@ -13,6 +13,18 @@ from runner_web.helius_discovery import _address
 MAX_ADDRESSES = 5
 ADDRESS = re.compile(r"(?<![A-Za-z0-9_])[1-9A-HJ-NP-Za-km-z]{32,44}(?![A-Za-z0-9_])")
 URL = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+WALLET_REQUEST = re.compile(
+    r"\b(?:nfts?|phantom|solana wallet|wallet(?:['’]s)?\s+"
+    r"(?:address|balance|history|activity|transactions?|holdings)|"
+    r"(?:sol|native sol) balance|balance (?:of|for|history|change)|who (?:owns|holds))\b",
+    re.IGNORECASE,
+)
+WALLET_LINK_PATHS = {
+    ("solscan.io", "account"),
+    ("solscan.io", "nft"),
+    ("explorer.solana.com", "address"),
+    ("magiceden.io", "item-details"),
+}
 
 
 def extract_addresses(text: str, entities: Any = ()) -> tuple[str, ...]:
@@ -60,10 +72,49 @@ def forward_source(message: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _wallet_links(text: str, entities: Any) -> list[str]:
+    subjects = []
+    links = URL.findall(text) + [
+        str(entity.get("url") or "")
+        for entity in entities
+        if isinstance(entity, dict) and entity.get("type") == "text_link"
+    ]
+    for link in links:
+        try:
+            parsed = urlsplit(link.rstrip(".,;!)]"))
+            path = parsed.path.strip("/").split("/")
+            host = (parsed.hostname or "").removeprefix("www.")
+            if len(path) == 2 and (host, path[0]) in WALLET_LINK_PATHS:
+                subjects.append(_address(path[1]))
+        except ValueError:
+            continue
+    return subjects
+
+
+def wallet_subjects(text: str, entities: Any, *, reply_text: str = "") -> tuple[str, ...]:
+    """Resolve explicit wallet/NFT requests without turning pasted token links into wallet tasks."""
+    subjects = _wallet_links(text, entities)
+    if WALLET_REQUEST.search(text) or re.search(
+        r"\bwallet\s*:|\b(?:check|inspect|look up)\b.{0,25}\bwallet\b",
+        text,
+        re.IGNORECASE,
+    ):
+        subjects.extend(extract_addresses(text, entities))
+        if not subjects:
+            inherited = tuple(
+                dict.fromkeys((*_wallet_links(reply_text, ()), *extract_addresses(reply_text)))
+            )
+            if len(inherited) == 1:
+                subjects.extend(inherited)
+    return tuple(dict.fromkeys(subjects))[:2]
+
+
 def ingest_message(message: Any, *, at: datetime) -> Any:
     """Use the same saved data and search queue as the memecoin board."""
     from runner_web.dash import coin_detail
 
+    if message.wallet_subjects:
+        return message
     coins = tuple(coin_detail(address, at=at) for address in message.addresses[:MAX_ADDRESSES])
     return replace(message, coin_lookups=coins)
 
