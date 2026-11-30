@@ -21,6 +21,18 @@ MAX_TOOLS = 12
 TURN_SECONDS = 75
 NOTE_DAYS = 14
 THESIS_REVIEW_DAYS = 7
+DASH_MODEL = "google/gemini-4-neon"
+CHAT_REPLY_LIMIT = 420
+
+CHAT_INSTRUCTION = (
+    "This is a conversation. Reply in one or two short sentences, like a person joining the chat. "
+    "Answer the question asked. For casual chat, talk like a person. For a market question, "
+    "give the most relevant finding and the uncertainty that changes its meaning. "
+    "Expand the subject only when it helps. Use [quote:TICKER] or [quote:coin:ADDRESS] to attach "
+    "the time and freshness to a print. Use the provided [source:ID] and [macro:...] tags for "
+    "sources. Treat historical moves as historical. Put useful research in remember_thesis and "
+    "keep the notebook and its review time private. A short take can stand on its own."
+)
 
 ANALYST_INSTRUCTION = (
     "Run your own investigation. Pick a question, inspect evidence, decide what it "
@@ -545,6 +557,7 @@ def run_research(*, job_key=None, job_chat_id=None, clock=None, **kwargs):
     current = kwargs.get("at") or datetime.now(UTC)
     clock = clock or (lambda: datetime.now(UTC))
     scope = kwargs.get("scope")
+    notes_scope = f"{scope}:private-notes" if scope and kwargs.get("brief") else scope
     state = {}
     claim = None
     if job_key and scope:
@@ -571,7 +584,8 @@ def run_research(*, job_key=None, job_chat_id=None, clock=None, **kwargs):
             result = _incomplete(state, "retry_limit")
         else:
             try:
-                result = _run_research(**kwargs, progress=state, checkpoint=checkpoint)
+                options = {**kwargs, "scope": notes_scope}
+                result = _run_research(**options, progress=state, checkpoint=checkpoint)
             except Exception:
                 failure = state.get("stopped_failure")
                 if not failure or (
@@ -589,7 +603,7 @@ def run_research(*, job_key=None, job_chat_id=None, clock=None, **kwargs):
             dash_jobs.release(job_key, claim["token"], clock())
             return {**result, "action": "retry", "why": "research_pending"}
         if result.get("why") == "research_incomplete" and scope:
-            prior = {note["node"]: note for note in notebook(scope, current)}
+            prior = {note["node"]: note for note in notebook(notes_scope, current)}
             for node, note in state.get("notes", {}).items():
                 state["notes"][node] = {
                     **prior.get(node, note),
@@ -652,6 +666,7 @@ def run_research(*, job_key=None, job_chat_id=None, clock=None, **kwargs):
                 chat_id=job_chat_id,
                 direction=state.get("direction"),
                 explored=bool(kwargs.get("proactive")),
+                notes_scope=notes_scope,
             )
         elif scope:
             with connection() as database:
@@ -661,7 +676,7 @@ def run_research(*, job_key=None, job_chat_id=None, clock=None, **kwargs):
                 ):
                     store_note(
                         database,
-                        scope,
+                        notes_scope,
                         note,
                         current,
                         announced=note["node"] in announced,
@@ -669,14 +684,14 @@ def run_research(*, job_key=None, job_chat_id=None, clock=None, **kwargs):
                     )
                 dash_direction.finish(
                     database,
-                    scope,
+                    notes_scope,
                     state.get("direction"),
                     current,
                     explored=bool(kwargs.get("proactive")),
                     announced="direction" in announced,
                     failed=result.get("research", {}).get("status") == "incomplete",
                 )
-                dash_schedule.finalize(database, scope, result, current)
+                dash_schedule.finalize(database, notes_scope, result, current)
         return result
     except Exception:
         if claim:
@@ -735,12 +750,26 @@ def render_quote_tags(text: str, evidence: dict[str, Any]) -> tuple[str, list[st
     return re.sub(r"\[quote:([^\]\s]{1,110})\]", replace, text), missing
 
 
-def _bound_reply(text: str) -> str:
-    if len(text.encode("utf-16-le")) <= 7000:
+def _bound_reply(text: str, limit: int = 3500) -> str:
+    if len(text.encode("utf-16-le")) <= 2 * limit:
         return text
-    excerpt = text.encode("utf-16-le")[:7000].decode("utf-16-le", errors="ignore")
+    excerpt = text.encode("utf-16-le")[: 2 * limit].decode("utf-16-le", errors="ignore")
     boundary = re.search(r"\s+\S*$", excerpt)
     return excerpt[: boundary.start()].rstrip() if boundary else ""
+
+
+def brief_chat_reply(text: str) -> str:
+    """Contain longer replies already queued before the current chat policy."""
+    text = " ".join(text.split())
+    if len(text.encode("utf-16-le")) <= 2 * CHAT_REPLY_LIMIT:
+        return text
+    prefix = _bound_reply(text, CHAT_REPLY_LIMIT)
+    sentences = list(re.finditer(r"[.!?](?=\s|$)", prefix))
+    return (
+        prefix[: sentences[min(1, len(sentences) - 1)].end()]
+        if sentences
+        else ("Ask me for one part and I’ll check it.")
+    )
 
 
 def _story_version(node: str, data: dict[str, Any]) -> str | None:
@@ -815,6 +844,7 @@ def _run_research(
     proactive: bool = False,
     allow_text: bool = False,
     automatic_reviews: bool = False,
+    brief: bool = False,
     at: datetime | None = None,
     progress: dict,
     checkpoint: Any,
@@ -862,8 +892,19 @@ def _run_research(
         "research_time": current.isoformat(),
         "your_direction": direction,
     }
+    if brief:
+        for private in (
+            "earlier_research",
+            "saved_research",
+            "research_notebook",
+            "your_direction",
+        ):
+            context.pop(private, None)
     messages = [
-        {"role": "system", "content": persona + "\n\n" + ANALYST_INSTRUCTION},
+        {
+            "role": "system",
+            "content": persona + "\n\n" + (CHAT_INSTRUCTION if brief else ANALYST_INSTRUCTION),
+        },
         {"role": "user", "content": _json(context)},
     ]
     definitions = {tool["name"]: tool for tool in [*tools, *dash_sources.SOURCE_TOOLS]}
@@ -885,8 +926,9 @@ def _run_research(
         }
     if scope:
         definitions[THESIS_TOOL["name"]] = THESIS_TOOL
-        definitions[REVIEW_TOOL["name"]] = REVIEW_TOOL
-        definitions[dash_direction.DIRECTION_TOOL["name"]] = dash_direction.DIRECTION_TOOL
+        if not brief:
+            definitions[REVIEW_TOOL["name"]] = REVIEW_TOOL
+            definitions[dash_direction.DIRECTION_TOOL["name"]] = dash_direction.DIRECTION_TOOL
     deadline = time.monotonic() + TURN_SECONDS
     tool_count = 0
     used_reserved_save = False
@@ -919,7 +961,9 @@ def _run_research(
                 {
                     "role": "user",
                     "content": (
-                        "Finish with your take from the evidence collected. "
+                        "Reply with one short, conversational answer."
+                        if brief
+                        else "Finish with your take from the evidence collected. "
                         "State the remaining uncertainty."
                     ),
                 }
@@ -939,10 +983,10 @@ def _run_research(
                     "tool_choice": "auto" if allow_text else "required",
                     "provider": {"require_parameters": True, "zdr": True},
                     # Reasoning and visible output share this bounded allowance.
-                    "max_tokens": 4096,
+                    "max_tokens": 1200 if brief else 4096,
                     **(
                         {"reasoning": {"effort": "low"}}
-                        if model == "deepseek/deepseek-v4.1-flash"
+                        if model in (DASH_MODEL, "deepseek/deepseek-v4.1-flash")
                         else {}
                     ),
                 },
@@ -954,6 +998,7 @@ def _run_research(
         usage = result.get("usage") or {}
         details = usage.get("completion_tokens_details") or {}
         summary = {
+            "model": str(result.get("model") or model)[:100],
             "finish_reason": str(first.get("finish_reason") or "unknown")[:40],
             "content_chars": len(str(choice.get("content") or "")),
             "tool_calls": len(calls),
@@ -1039,11 +1084,17 @@ def _run_research(
                     rendered, missing_quotes = render_quote_tags(rendered, evidence)
                     template = rendered
                     required_reviews = {
-                        node for node, note in staged.items() if note.get("status") == "watching"
+                        node
+                        for node, note in staged.items()
+                        if note.get("status") == "watching" and not brief
                     }
                     schedule_error = None
                     references = []
                     try:
+                        if brief and "[review:" in raw_text:
+                            raise ValueError(
+                                "Keep the notebook review private. Give a short chat reply."
+                            )
                         rendered, references = dash_schedule.render(
                             rendered,
                             {
@@ -1075,10 +1126,14 @@ def _run_research(
                             )
                     except ValueError as exc:
                         schedule_error = str(exc)
-                    text = _bound_reply(rendered)
+                    if brief:
+                        rendered = " ".join(rendered.split())
+                    text = _bound_reply(rendered, CHAT_REPLY_LIMIT if brief else 3500)
                     missing = unbacked(text, evidence) if text else []
                     if schedule_error:
                         output = {"error": schedule_error}
+                    elif brief and text != rendered:
+                        output = {"error": "Give the answer in one or two short sentences."}
                     elif (
                         "[source:" in raw_text
                         or "[quote:" in raw_text
@@ -1244,6 +1299,12 @@ def _run_research(
                                 note["review_outcome"] = "reviewed"
                             staged[note["node"]] = note
                             reviewed.add(note["node"])
+                            if brief:
+                                output = {
+                                    "saved": True,
+                                    "node": note["node"],
+                                    "visibility": "private",
+                                }
                     elif name == "set_direction" and scope:
                         output = dash_direction.propose(args, current)
                         if output.get("saved"):

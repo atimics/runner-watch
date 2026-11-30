@@ -310,11 +310,13 @@ Earlier replies provide conversation context; current lookups supply market fact
 Each halt uses its latest saved version, so a resumption updates the same halt.
 An empty model action gets one retry and then a short error reply.
 
-`DASH_MODEL` picks the model for Dash's chat turn and desk note. It defaults to
-the Flash model, so nothing changes until it is set. The requests still send
-`require_parameters` and `zdr`; a router model (for example `typesafe/jev-router`,
-which lists no supported parameters) may fail these options, so try any new
-`DASH_MODEL` on a test chat first.
+Dash uses Gemini 4 Neon for chat and desk research. `DASH_MODEL` can override the
+default `google/gemini-4-neon`. The gateway requires tool parameter support and
+zero data retention.
+
+Regular chat uses short replies and a separate private notebook. A direct message
+can request a detailed answer. Proactive desk notes use the dedicated room's
+research notebook.
 
 ### Dash's own research and views
 
@@ -353,7 +355,7 @@ mind. An unchanged view can finish with `hold`. Other chats and topics use their
 notes in later replies. A review time means the first eligible worker tick after
 that time.
 
-`TELEGRAM_ROOM_CHAT_ID` names the room, with the last active group as its fallback.
+`TELEGRAM_ROOM_CHAT_ID` sets the only group eligible for proactive desk notes.
 `DASH_DESK_NOTE_MIN_GAP_SECONDS` (3000) spaces posts. The previous desk note supplies
 context, and an identical note is held.
 

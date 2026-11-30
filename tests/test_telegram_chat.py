@@ -1285,3 +1285,13 @@ def test_the_worker_only_touches_the_wallet_when_there_is_work(wired, monkeypatc
 
     # The first pass has work; later passes stay inside the idle window.
     assert len(wallets) == 1
+
+
+def test_detailed_chat_requires_a_direct_message():
+    from dataclasses import replace
+
+    group = _parse(_update("give me the full analysis", mention=True))
+    assert not chat.verbose_chat_requested(group)
+    private = replace(group, chat_type="private")
+    assert chat.verbose_chat_requested(private)
+    assert not chat.verbose_chat_requested(replace(private, text="How's it going?"))

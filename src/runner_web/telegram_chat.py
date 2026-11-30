@@ -263,6 +263,18 @@ class InboundMessage:
     reply_text: str = ""
 
 
+_DETAIL_REQUEST = re.compile(
+    r"\b(?:deep dive|full (?:analysis|breakdown|writeup|write-up|report)|"
+    r"go (?:deeper|in depth)|in detail|in depth|long version|walk me through)\b",
+    re.IGNORECASE,
+)
+
+
+def verbose_chat_requested(message: InboundMessage) -> bool:
+    """Long-form chat is opt-in and belongs in a direct message."""
+    return message.chat_type == "private" and bool(_DETAIL_REQUEST.search(message.text))
+
+
 def _entity_text(text: str, entity: dict[str, Any]) -> str:
     start = int(entity.get("offset") or 0)
     length = int(entity.get("length") or 0)
@@ -1079,33 +1091,12 @@ def record_action(
 
 
 def room_chat_id() -> int | None:
-    """Where Dash speaks proactively: the room, not the announcement channel.
-
-    TELEGRAM_ROOM_CHAT_ID wins; otherwise it is the last room that spoke to us.
-    """
-
-    configured = os.getenv("TELEGRAM_ROOM_CHAT_ID", "").strip()
-    if configured:
-        try:
-            return int(configured)
-        except ValueError:
-            return None
-    from runner_web.db import connection
-
-    with connection() as database:
-        rows = database.execute(
-            "SELECT chat_id,payload_json FROM telegram_updates WHERE chat_id<0 "
-            "ORDER BY update_id DESC LIMIT 100"
-        ).fetchall()
-    for row in rows:
-        try:
-            payload = json.loads(row["payload_json"])
-            message = payload.get("message") or payload.get("edited_message") or {}
-            if (message.get("chat") or {}).get("type") in {"group", "supergroup"}:
-                return int(row["chat_id"])
-        except (TypeError, ValueError):
-            continue
-    return None
+    """The group explicitly configured to receive proactive desk notes."""
+    try:
+        chat_id = int(os.getenv("TELEGRAM_ROOM_CHAT_ID", ""))
+    except ValueError:
+        return None
+    return chat_id if chat_id < 0 else None
 
 
 def recent_transcript(
