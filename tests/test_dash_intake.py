@@ -99,13 +99,15 @@ def test_forwarder_bots_require_configured_sender_id(monkeypatch):
     assert _parse(_update(CA, is_bot=True, user_id=BOT_ID)) is None
 
 
-def test_dm_never_becomes_the_proactive_group_destination(monkeypatch):
+def test_recent_groups_and_dms_cannot_choose_the_desk_destination(monkeypatch):
     monkeypatch.delenv("TELEGRAM_ROOM_CHAT_ID", raising=False)
     private = _forward(update_id=2)
     private["message"]["chat"]["id"] = 4242
     with connection() as database:
         telegram_chat.record_update(database, _update("hello"), NOW)
         telegram_chat.record_update(database, private, NOW)
+    assert telegram_chat.room_chat_id() is None
+    monkeypatch.setenv("TELEGRAM_ROOM_CHAT_ID", str(CHAT))
     assert telegram_chat.room_chat_id() == CHAT
 
 

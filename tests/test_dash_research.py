@@ -526,3 +526,33 @@ def test_bad_tool_arguments_and_unknown_tools_get_feedback():
     replies = [json.loads(m["content"]) for m in requests[1]["messages"] if m["role"] == "tool"]
     assert len(replies) == 3
     assert all("error" in reply for reply in replies)
+
+
+def test_brief_reply_saves_notebook_work_without_sharing_it():
+    long_note = "Evidence for the private notebook should stay here. " * 12
+    result, requests = run(
+        [
+            turn(("remember_thesis", thesis(thesis=long_note))),
+            turn(("reply", {"text": long_note})),
+            turn(("reply", {"text": "The setup still needs a fresh print."})),
+        ],
+        evidence={"ticker:TEST": {"known": True, "price": 2}},
+        brief=True,
+        model=research.DASH_MODEL,
+    )
+    assert result["text"] == "The setup still needs a fresh print."
+    assert requests[0]["model"] == "google/gemini-4-neon"
+    assert requests[0]["max_tokens"] == 1200
+    assert requests[0]["reasoning"] == {"effort": "low"}
+    assert "research_notebook" not in json.loads(requests[0]["messages"][1]["content"])
+    assert "review_schedule" not in result
+    assert research.notebook(SCOPE, NOW) == []
+    saved = research.notebook(f"{SCOPE}:private-notes", NOW)
+    assert saved[0]["thesis"] == long_note.strip()
+    assert "announced_review_at" not in saved[0]
+
+
+def test_brief_delivery_caps_old_queued_analysis_at_the_lead():
+    assert research.brief_chat_reply("Tape is quiet. I'd wait. " + "More analysis. " * 40) == (
+        "Tape is quiet. I'd wait."
+    )

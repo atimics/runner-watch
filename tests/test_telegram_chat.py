@@ -735,7 +735,7 @@ def test_exhausted_chat_errors_are_terminal(wired):
     assert row["last_error"] == "RuntimeError"
 
 
-def test_a_full_analysis_reaches_the_followup_history(wired):
+def test_group_followup_history_only_contains_the_short_reply(wired):
     from runner_web import main as web_main
 
     text = "My take: the move needs stronger volume. " * 35
@@ -748,7 +748,12 @@ def test_a_full_analysis_reaches_the_followup_history(wired):
     assert result["replied"] == 1
     with connection() as database:
         transcript = chat.recent_transcript(database, CHAT, before_update_id=2)
-    assert transcript[-1]["said"] == text
+    assert (
+        transcript[-1]["said"]
+        == "My take: the move needs stronger volume. ".strip()
+        + " My take: the move needs stronger volume."
+    )
+    assert "breakout" not in transcript[-1]["said"]
 
 
 def test_every_mention_in_one_backlog_gets_an_answer(wired):
@@ -1285,3 +1290,13 @@ def test_the_worker_only_touches_the_wallet_when_there_is_work(wired, monkeypatc
 
     # The first pass has work; later passes stay inside the idle window.
     assert len(wallets) == 1
+
+
+def test_detailed_chat_requires_a_direct_message():
+    from dataclasses import replace
+
+    group = _parse(_update("give me the full analysis", mention=True))
+    assert not chat.verbose_chat_requested(group)
+    private = replace(group, chat_type="private")
+    assert chat.verbose_chat_requested(private)
+    assert not chat.verbose_chat_requested(replace(private, text="How's it going?"))

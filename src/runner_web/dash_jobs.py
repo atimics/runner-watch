@@ -177,11 +177,22 @@ def release(identity, token, at):
 
 
 def finish(
-    identity, token, scope, result, notes, at, *, chat_id=None, direction=None, explored=False
+    identity,
+    token,
+    scope,
+    result,
+    notes,
+    at,
+    *,
+    chat_id=None,
+    direction=None,
+    explored=False,
+    notes_scope=None,
 ):
     from runner_web import dash_direction, dash_schedule
     from runner_web.dash_research import store_note
 
+    notes_scope = notes_scope or scope
     with connection() as database:
         row = database.execute(
             "UPDATE dash_research_jobs SET status='complete',result_json=?,state_json='{}',"
@@ -211,7 +222,7 @@ def finish(
         for note in sorted(notes.values(), key=lambda item: not item.get("_base_revision")):
             store_note(
                 database,
-                scope,
+                notes_scope,
                 note,
                 at,
                 announced=note["node"] in announced,
@@ -219,7 +230,7 @@ def finish(
             )
         dash_direction.finish(
             database,
-            scope,
+            notes_scope,
             direction,
             at,
             explored=explored,
@@ -229,7 +240,7 @@ def finish(
                 result.get("research", {}).get("attempt_started_at")
             ),
         )
-        dash_schedule.finalize(database, scope, result, at)
+        dash_schedule.finalize(database, notes_scope, result, at)
         database.execute(
             "UPDATE dash_research_jobs SET result_json=? WHERE id=? AND status='complete'",
             (json.dumps(result), identity),

@@ -495,6 +495,9 @@ from runner_web.telegram_chat import (
 from runner_web.telegram_chat import (
     spend_engagement as telegram_spend_engagement,
 )
+from runner_web.telegram_chat import (
+    verbose_chat_requested as telegram_verbose_chat_requested,
+)
 from runner_web.telegram_routes import (
     TelegramRouteDependencies,
     create_telegram_routes,
@@ -2147,6 +2150,8 @@ def _act_on_telegram_message(
     action = str(decision.get("action") or "hold")
     if action == "reply":
         text = str(decision.get("text") or "").strip()
+        if not telegram_verbose_chat_requested(message):
+            text = dash_research.brief_chat_reply(text)
         if not text:
             action = "hold"
         else:
@@ -2355,9 +2360,9 @@ def _telegram_chat_completion(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def _dash_model() -> str:
-    """The model for Dash's chat turn and desk note. Defaults to FLASH.model."""
+    """Model for Dash's chat and desk research."""
 
-    return os.getenv("DASH_MODEL", "").strip() or FLASH.model
+    return os.getenv("DASH_MODEL", "").strip() or dash_research.DASH_MODEL
 
 
 def _dash_evidence(grounded: dict[str, Any]) -> dict[str, Any]:
@@ -2399,25 +2404,27 @@ def _dash_research_action(message: Any, name: str, args: dict[str, Any]) -> dict
 
 def _generate_telegram_turn(message: Any, transcript: list[dict[str, Any]]) -> dict[str, Any]:
     """Give Dash the room, current evidence, and time to form his own view."""
+    brief = not telegram_verbose_chat_requested(message)
     with connection() as database:
         grounded = telegram_prefetch_for(message, database)
-    world = dash_world()
+    world = {} if brief else dash_world()
     context = {
         **world,
-        "market_session": world["session"],
+        "market_session": world.get("session") or market_clock(),
         "already_looked_up": grounded,
         "room": {
-            "name": "RATi Runners",
             "speaker": message.user_name,
             "said": message.text,
             "tickers_mentioned": list(message.tickers),
             "replying_to": message.reply_text,
             "addressed_you": message.addressed,
-            "recent": transcript,
+            "recent": transcript[-6:] if brief else transcript,
             "your_recent_actions": dash_recent_actions(message.chat_id),
         },
     }
-    evidence = {"world": world, **_dash_evidence(grounded)}
+    evidence = _dash_evidence(grounded)
+    if world:
+        evidence["world"] = world
     return dash_research.run_research(
         context=context,
         persona=CHEETAH_PERSONA,
@@ -2431,11 +2438,7 @@ def _generate_telegram_turn(message: Any, transcript: list[dict[str, Any]]) -> d
         job_key=f"telegram:{message.update_id}",
         act=lambda name, args: _dash_research_action(message, name, args),
         allow_text=True,
-        automatic_reviews=(
-            DASH_DESK_NOTES_ENABLED
-            and message.chat_id == telegram_room_chat_id()
-            and not message.message_thread_id
-        ),
+        brief=brief,
     )
 
 
@@ -2542,6 +2545,7 @@ def _write_telegram_reply(
     message: Any, transcript: list[dict[str, Any]], plan: Any, now: datetime
 ) -> dict[str, Any]:
     """Use the decision as a starting point for Dash's own research and judgment."""
+    brief = not telegram_verbose_chat_requested(message)
     with connection() as database:
         grounded = telegram_prefetch_for(message, database)
     evidence = _dash_evidence(grounded)
@@ -2593,11 +2597,7 @@ def _write_telegram_reply(
         act=act,
         allow_text=True,
         at=now,
-        automatic_reviews=(
-            DASH_DESK_NOTES_ENABLED
-            and message.chat_id == telegram_room_chat_id()
-            and not message.message_thread_id
-        ),
+        brief=brief,
     )
 
 

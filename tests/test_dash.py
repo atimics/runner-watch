@@ -1692,16 +1692,15 @@ def test_a_refusal_is_not_remembered_and_another_update_acts_again():
     assert dash.dash_once(6, "make_call", "AAA", lambda: outcomes.pop(0))["n"] == 2
 
 
-def test_dash_model_defaults_to_flash_and_can_be_overridden(monkeypatch):
+def test_dash_model_defaults_to_neon_and_can_be_overridden(monkeypatch):
     from runner_web import main as web_main
-    from runner_web.ai_kol import FLASH
 
     monkeypatch.delenv("DASH_MODEL", raising=False)
-    assert web_main._dash_model() == FLASH.model
+    assert web_main._dash_model() == "google/gemini-4-neon"
     monkeypatch.setenv("DASH_MODEL", "  vendor/other-model ")
     assert web_main._dash_model() == "vendor/other-model"
     monkeypatch.setenv("DASH_MODEL", "  ")
-    assert web_main._dash_model() == FLASH.model
+    assert web_main._dash_model() == "google/gemini-4-neon"
 
 
 def test_the_desk_note_uses_the_dash_model(monkeypatch):
