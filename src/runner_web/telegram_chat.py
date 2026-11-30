@@ -46,6 +46,12 @@ TICKER_PATTERN = re.compile(r"\$([A-Za-z][A-Za-z0-9]*(?:[.-][A-Za-z0-9]+)*)\b")
 # market's own company map knows the symbol. "what is MSGM doing" then prefetches
 # the same lookup "$MSGM" always did, while ordinary prose stays prose.
 BARE_TICKER_PATTERN = re.compile(r"\b([A-Z0-9]+(?:[.-][A-Z0-9]+)*)\b")
+STOCK_LOOKUP_PATTERN = re.compile(
+    r"(?:@[A-Za-z0-9_]+[\s,:]+)?"
+    r"(?:(?:please\s+)?(?P<action>look\s*up|quote(?:\s+for)?|price\s+(?:for|of)|ticker)\s+)?"
+    r"(?P<ticker>\$?[A-Z0-9]+(?:[.-][A-Z0-9]+)*)[?.!]?$",
+    re.IGNORECASE,
+)
 TICKER_STOPWORDS = frozenset(
     {
         "CEO",
@@ -94,8 +100,7 @@ def resolve_tickers(database: Any, text: str, *, limit: int | None = None) -> li
     """The tickers a message points at, cashtag or bare symbol.
 
     A cashtag is explicit and always counts. A bare capitalised word only counts
-    when the SEC company map already knows it, so a message that names a ticker
-    without the dollar sign is grounded the same way and ordinary prose is not.
+    when the SEC company map or verified stock coverage already knows it.
     Chat shorthand that happens to collide with a symbol (CEO, DD, RVOL) is left
     alone.
     """
@@ -118,11 +123,7 @@ def resolve_tickers(database: Any, text: str, *, limit: int | None = None) -> li
             continue
         if len(token) < 3 and text.strip().rstrip("?.!") != match:
             continue
-        known = database.execute(
-            "SELECT 1 FROM sec_companies WHERE UPPER(ticker)=? LIMIT 1",
-            (token,),
-        ).fetchone()
-        if known:
+        if _has_stock_page(database, token):
             found.append(token)
     return found[:budget]
 
@@ -148,14 +149,22 @@ def page_tickers(database: Any, text: str) -> set[str]:
     link to a stock page that does not exist is worse than no link.
     """
 
-    found = resolve_tickers(database, text, limit=8)
     return {
         symbol
-        for symbol in found
-        if database.execute(
-            "SELECT 1 FROM sec_companies WHERE UPPER(ticker)=? LIMIT 1", (symbol,)
-        ).fetchone()
+        for symbol in resolve_tickers(database, text, limit=8)
+        if _has_stock_page(database, symbol)
     }
+
+
+def _has_stock_page(database: Any, ticker: str) -> bool:
+    return (
+        database.execute(
+            "SELECT 1 FROM sec_companies WHERE UPPER(ticker)=? "
+            "UNION ALL SELECT 1 FROM stock_coverage WHERE ticker=? AND status='covered' LIMIT 1",
+            (ticker, ticker),
+        ).fetchone()
+        is not None
+    )
 
 
 def format_reply(
@@ -490,6 +499,8 @@ CHEETAH_PERSONA = (
     "conversation_tickers supplies a recent subject from this speaker or their "
     "reply target. Keep the conversation's people and topics clear. "
     "Use sourced numbers and explain internal scanner states in everyday words. "
+    "Stock lookups can request shared coverage. Describe a pending listing or missing quote "
+    "as pending. Use the quote's own time. Scanner states require scanner evidence. "
     "Offer market analysis; leave personal investment decisions with the reader. "
     "Your public Calls use your Flash allowance and are scored beside everyone "
     "else's. Open one when your research and conviction support it. Scanner rules "
@@ -555,7 +566,7 @@ TOOL_SCHEMA = (
             "Nodes: board, board:<page>, runners, events, halts, community, sector:<name>, "
             "macro, macro:rates, macro:inflation, macro:credit, macro:breadth, "
             "sports, sports:<league>, memecoins, coin:<contract address or id>, "
-            "report:pre, report:post, ticker:<SYM>."
+            "report:pre, report:post, ticker:<SYM>. Expanding a ticker requests shared coverage."
         ),
         "parameters": {
             "type": "object",
@@ -611,7 +622,7 @@ TOOL_SCHEMA = (
 )
 
 
-def look_up_ticker(ticker: str) -> dict[str, Any]:
+def look_up_ticker(ticker: str, *, request_coverage: bool = False) -> dict[str, Any]:
     """What the app already knows about a ticker, for the cheetah to quote.
 
     Everything here comes from stored evidence or the shared price resolver, so a
@@ -622,14 +633,33 @@ def look_up_ticker(ticker: str) -> dict[str, Any]:
     from runner_web.dash_stories import filing_windows
     from runner_web.main import _public_ticker_detail_data
     from runner_web.quotes import corroborate_quote, dash_quote_fields, market_mark
+    from runner_web.stock_coverage import request_stock_lookup, stock_lookup_status
 
     symbol = normalize_ticker(ticker)
     if not symbol:
         return {"ticker": ticker, "known": False}
+    coverage = request_stock_lookup(symbol) if request_coverage else stock_lookup_status(symbol)
+    coverage_fields = (
+        {
+            "stock_coverage": {
+                field: coverage[field]
+                for field in ("ticker", "status", "reason", "source_url", "updated_at")
+                if field in coverage
+            }
+        }
+        if coverage
+        else {}
+    )
+    verified = bool(coverage and coverage["status"] == "covered")
     detail = _public_ticker_detail_data(symbol) or {}
-    mark = market_mark(symbol)
-    if not detail and mark is None:
-        return {"ticker": symbol, "known": False, "quote_freshness": "unavailable"}
+    mark = market_mark(symbol) if detail else market_mark(symbol, refresh=False)
+    if not detail and not verified and mark is None:
+        return {
+            "ticker": symbol,
+            "known": False,
+            "quote_freshness": "unavailable",
+            **coverage_fields,
+        }
     current = detail.get("current") or {}
     quote = mark if mark is not None else current
     price_fields = dash_quote_fields(quote, at=_utc(), lane=(mark or {}).get("source", "scan"))
@@ -672,7 +702,9 @@ def look_up_ticker(ticker: str) -> dict[str, Any]:
     return {
         "ticker": symbol,
         "known": True,
-        "company": detail.get("company"),
+        "company": (coverage.get("name") if verified else None) or detail.get("company"),
+        "exchange": (coverage.get("exchange") if verified else None) or detail.get("exchange"),
+        **coverage_fields,
         **price_fields,
         "price_as_of": price_fields["quote_as_of"],
         "previous_close": quote.get("previous_close"),
@@ -759,8 +791,13 @@ def prefetch_for(message: InboundMessage, database: Any) -> dict[str, Any]:
     name rather than stall.
     """
 
-    symbols = conversation_tickers(message, database)
-    looked = [look_up_ticker(symbol) for symbol in symbols]
+    requested = _requested_stock_lookup(message) if PREFETCH_LIMIT else ""
+    symbols = [requested] if requested else conversation_tickers(message, database)
+    looked = (
+        [look_up_ticker(requested, request_coverage=True)]
+        if requested
+        else [look_up_ticker(symbol) for symbol in symbols]
+    )
     grounded: dict[str, Any] = {
         "resolved_tickers": symbols,
         "conversation_tickers": symbols,
@@ -782,6 +819,20 @@ def prefetch_for(message: InboundMessage, database: Any) -> dict[str, Any]:
         except Exception:  # pragma: no cover - prefetch is optional grounding
             LOG.debug("Telegram prefetch grounding failed", exc_info=True)
     return grounded
+
+
+def _requested_stock_lookup(message: InboundMessage) -> str:
+    """Distinguish a direct lookup from a symbol inherited as context."""
+    if not message.addressed or message.addresses or message.forwarded or message.sender_is_bot:
+        return ""
+    match = STOCK_LOOKUP_PATTERN.fullmatch(message.text)
+    if not match:
+        return ""
+    raw = match["ticker"]
+    if not (match["action"] or raw.startswith("$") or raw.isupper()):
+        return ""
+    symbol = normalize_ticker(raw)
+    return symbol if raw.startswith("$") or symbol not in TICKER_STOPWORDS else ""
 
 
 _TRADE_STATE_PLAIN = {

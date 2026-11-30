@@ -42,6 +42,7 @@ BASE_REQUIRED_WORKER_NAMES = frozenset(
         "scan-collection",
         "market-reports",
         "hot-quotes",
+        "stock-coverage",
         "telegram-chat",
         "telegram-alert-sweep",
         "massive-backfill",

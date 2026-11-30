@@ -449,7 +449,10 @@
     if (!surface || surface.contains(document.activeElement) || document.querySelector('dialog[open]')) return;
     const key = pageKey(), version = ++surfaceRequestNumber;
     try {
-      const response = await fetch(screen?.surface_url || location.href);
+      const url = new URL(screen?.surface_url || location.href, location.href);
+      const market = screen?.market || document.querySelector('form.search')?.dataset.market;
+      if (market === 'stocks' && url.searchParams.has('q')) url.searchParams.set('suggest', '1');
+      const response = await fetch(url);
       if (!response.ok || response.redirected) return;
       const html = await response.text();
       if (pageKey() !== key || version !== surfaceRequestNumber) return;
@@ -603,6 +606,9 @@
       controller = new AbortController();
       try {
         const url = new URL(form.action); url.searchParams.set('q', query); url.searchParams.set('view', 'list');
+        if (market === 'stocks') url.searchParams.set('suggest', '1');
+        const coverage = form.querySelector('input[name="coverage"]');
+        if (coverage) url.searchParams.set('coverage', coverage.value);
         const ratified = form.querySelector('input[name="ratified"]');
         if (ratified && !ratified.disabled) url.searchParams.set('ratified', '1');
         const response = await fetch(url, {signal:controller.signal});
@@ -620,6 +626,12 @@
   input.addEventListener('focus', update);
   input.addEventListener('click', () => { if (popup.hidden) update(); });
   input.addEventListener('input', update);
+  list.addEventListener('click', event => {
+    if (market !== 'stocks' || label.textContent !== 'Matches') return;
+    const path = event.target.closest('a')?.pathname;
+    const ticker = path?.match(/^\/stock\/([A-Z0-9.-]+)$/i)?.[1];
+    if (ticker) fetch(`/api/stocks/${ticker}/coverage`, {method:'POST', keepalive:true}).catch(() => {});
+  });
   input.addEventListener('keydown', event => {
     if (event.key === 'Escape') { event.preventDefault(); close(); }
     if (['ArrowDown', 'ArrowUp'].includes(event.key)) {

@@ -1007,6 +1007,7 @@ def _start_worker_tasks(
         asyncio.create_task(scan_collection_worker(), name="scan-collection"),
         asyncio.create_task(market_report_worker(), name="market-reports"),
         asyncio.create_task(hot_quote_worker(), name="hot-quotes"),
+        asyncio.create_task(shared_stock_coverage_worker(), name="stock-coverage"),
         asyncio.create_task(price_gap_worker(), name="price-gaps"),
         asyncio.create_task(telegram_chat_worker(), name="telegram-chat"),
         asyncio.create_task(dash_desk_note_worker(), name="dash-desk-notes"),
@@ -2040,6 +2041,31 @@ async def hot_quote_worker() -> None:
         except Exception as exc:
             worker_state("hot_quotes_last_error", str(exc)[:500])
         await asyncio.sleep(delay)
+
+
+async def shared_stock_coverage_worker() -> None:
+    from runner_web.stock_coverage import refresh_shared_stock_quotes, refresh_stock_coverage
+
+    await asyncio.sleep(15)
+    while True:
+        try:
+            lookups = await run_in_threadpool(refresh_stock_coverage)
+            current = now()
+            quotes = await run_in_threadpool(
+                refresh_shared_stock_quotes,
+                at=current,
+                market_active=market_clock(current)["scanner_active"],
+            )
+            worker_state(
+                "stock_coverage_last_refresh",
+                json.dumps({"lookups": lookups, "quotes": quotes}, separators=(",", ":")),
+            )
+            worker_state("stock_coverage_last_error", "")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            worker_state("stock_coverage_last_error", str(exc)[:500])
+        await asyncio.sleep(60)
 
 
 TELEGRAM_CHAT_INTERVAL_SECONDS = max(3, int(os.getenv("TELEGRAM_CHAT_INTERVAL_SECONDS", "5")))
@@ -7756,8 +7782,12 @@ def runners_board_response(
     runner_session: str | None,
     view: str,
 ) -> HTMLResponse:
+    from runner_web.quotes import normalize_ticker
+    from runner_web.stock_coverage import request_stock_lookup, stock_lookup_status
+
     query = request.query_params.get("q", "")
-    if not query.strip():
+    shared = request.query_params.get("coverage") == "shared"
+    if not query.strip() and not shared:
         return _simple_board_response(
             request,
             runner_session,
@@ -7765,11 +7795,34 @@ def runners_board_response(
             _stock_list_data(),
         )
 
-    base = _stock_search_base()
+    base = {} if shared else _stock_search_base()
     rows = list(base.get("rows") or [])
-    direct = _direct_ticker_item(query, rows)
-    if direct is not None:
-        rows.append(direct)
+    if not shared:
+        direct = _direct_ticker_item(query, rows)
+        if direct is not None:
+            rows.append(direct)
+    existing = {normalize_ticker(item.get("ticker")) for item in rows}
+    rows.extend(
+        row
+        for row in _shared_stock_rows(query)
+        if normalize_ticker(row.get("ticker")) not in existing
+    )
+    symbol = normalize_ticker(query)
+    lookup = None
+    if symbol:
+        exact = any(normalize_ticker(item.get("ticker")) == symbol for item in rows)
+        company = query.strip().casefold()
+        company_match = any(
+            company in str(item.get("company") or item.get("name") or "").casefold()
+            for item in rows
+        )
+        if request.query_params.get("suggest") == "1":
+            lookup = stock_lookup_status(symbol)
+        elif exact or not company_match:
+            enforce_rate(request, "stock-coverage", limit=30, seconds=60)
+            lookup = request_stock_lookup(symbol)
+            if lookup and lookup["status"] == "covered" and not exact:
+                rows.extend(_shared_stock_rows(symbol))
     return _simple_board(
         request,
         runner_session,
@@ -7779,7 +7832,51 @@ def runners_board_response(
         query,
         updated_at=str(base.get("updated_at") or ""),
         stories=base.get("stories") or {},
+        stock_lookup=lookup,
+        shared_stock_directory=shared,
     )
+
+
+@app.post("/api/stocks/{ticker}/coverage")
+def request_stock_coverage_api(ticker: str, request: Request) -> JSONResponse:
+    from runner_web.stock_coverage import request_stock_lookup
+
+    require_origin(request)
+    enforce_rate(request, "stock-coverage", limit=30, seconds=60)
+    lookup = request_stock_lookup(_clean_ticker(ticker))
+    if lookup is None:
+        raise HTTPException(404, "Stock lookup unavailable")
+    return JSONResponse(
+        {key: lookup.get(key) for key in ("ticker", "status", "name", "exchange", "updated_at")},
+        status_code=202 if lookup["status"] == "pending" else 200,
+    )
+
+
+def _shared_stock_rows(query: str) -> list[dict[str, Any]]:
+    from runner_web.stock_coverage import search_shared_stocks
+
+    return [
+        {
+            "ticker": record["ticker"],
+            "company": record.get("name") or record["ticker"],
+            **_shared_stock_quote_fields(record),
+        }
+        for record in search_shared_stocks(query)
+    ]
+
+
+def _shared_stock_quote_fields(quote: dict[str, Any] | None) -> dict[str, Any]:
+    from runner_web.quotes import dash_quote_fields
+
+    if quote is None or quote.get("price") is None:
+        return {}
+    fields = dash_quote_fields(quote, at=now(), lane="quote")
+    return {
+        "price": fields["price"] if fields["quote_freshness"] == "fresh" else None,
+        "change_pct": fields["change_pct"],
+        "quote_time": fields["quote_as_of"],
+        "price_source": quote.get("price_source") or quote.get("source"),
+    }
 
 
 def _all_public_pulse_rows() -> tuple[list[dict[str, Any]], str]:
@@ -7855,19 +7952,28 @@ def _simple_board(
     updated_at: str = "",
     stories: dict[str, dict[str, Any]] | None = None,
     requested: str = "",
+    stock_lookup: dict[str, Any] | None = None,
+    shared_stock_directory: bool = False,
 ) -> HTMLResponse:
     from runner_web.market_screens import listing
+    from runner_web.quotes import normalize_ticker
 
     screen = listing(
         market,
         items,
         view=view,
-        query=query,
+        query=(normalize_ticker(query) or query) if market == "stocks" else query,
         updated_at=updated_at,
         stories=stories,
         stock_calls=flash_open_calls(limit=500)["calls"] if market == "stocks" else None,
     )
+    screen["query"] = query.strip()[:80]
     screen["requested"] = requested
+    screen["stock_lookup"] = stock_lookup
+    screen["shared_stock_directory"] = shared_stock_directory
+    if shared_stock_directory:
+        screen["ranking_status"] = ""
+        screen["session_note"] = ""
     return _simple_board_response(request, session, market, screen)
 
 
@@ -8234,27 +8340,34 @@ def _clean_ticker(ticker: str) -> str:
 
 def _ticker_exists(ticker: str) -> bool:
     with connection() as db:
-        return (
-            db.execute(
-                """
+        row = db.execute(
+            """
                 SELECT 1 FROM sec_companies WHERE ticker=?
                 UNION SELECT 1 FROM sec_filings WHERE ticker=?
                 UNION SELECT 1 FROM scan_snapshots WHERE ticker=?
                 UNION SELECT 1 FROM public_market_events WHERE ticker=? LIMIT 1
                 """,
-                (ticker, ticker, ticker, ticker),
-            ).fetchone()
-            is not None
-        )
+            (ticker, ticker, ticker, ticker),
+        ).fetchone()
+    return row is not None or _shared_stock_coverage(ticker) is not None
+
+
+def _shared_stock_coverage(ticker: str) -> dict[str, Any] | None:
+    from runner_web.stock_coverage import stock_lookup_status
+
+    record = stock_lookup_status(ticker)
+    return record if record and record["status"] == "covered" else None
 
 
 def _direct_ticker_item(query: str, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Search opens any tracked ticker, not only the tickers on the pulse board."""
 
-    candidate = str(query or "").strip().upper().replace(".", "-")
-    if not candidate or not TICKER_RE.fullmatch(candidate):
+    from runner_web.quotes import normalize_ticker
+
+    candidate = normalize_ticker(query)
+    if not candidate:
         return None
-    existing = {str(item.get("ticker") or "").upper().replace(".", "-") for item in rows}
+    existing = {normalize_ticker(item.get("ticker")) for item in rows}
     if candidate in existing or not _ticker_exists(candidate):
         return None
     try:
@@ -8332,7 +8445,8 @@ def ticker_detail_data(ticker: str) -> dict[str, Any] | None:
         event["pulse_label"] = _pulse_label(event)
         event["event_at"] = event["filed_at"]
         events.append(event)
-    if not events and snapshot is None and company is None and not external_rows:
+    coverage = _shared_stock_coverage(ticker) if snapshot is None else None
+    if not events and snapshot is None and company is None and not external_rows and not coverage:
         return None
     if snapshot is not None:
         current = dict(snapshot)
@@ -8383,6 +8497,11 @@ def ticker_detail_data(ticker: str) -> dict[str, Any] | None:
             "risks": [],
             "source": "quiet",
         }
+    if coverage:
+        current.update(_shared_stock_quote_fields(ticker_quote(ticker, refresh=False)))
+        if not events:
+            current["score"] = None
+        current["coverage_lookup"] = True
     pressure = _market_trade_pressure(ticker)
     external = _external_event_context([dict(row) for row in external_rows])
     base_rates = {
@@ -8465,8 +8584,12 @@ def ticker_detail_data(ticker: str) -> dict[str, Any] | None:
             )
     return {
         "ticker": ticker,
-        "company": company["name"] if company else current.get("company", ticker),
-        "exchange": company["exchange"] if company else "Listed US stock",
+        "company": company["name"]
+        if company
+        else ((coverage or {}).get("name") or current.get("company", ticker)),
+        "exchange": company["exchange"]
+        if company
+        else ((coverage or {}).get("exchange") or "Listed US stock"),
         "coin_label": ticker[:2],
         "coin_tone": _coin_tone(ticker),
         "current": current,
@@ -8997,6 +9120,9 @@ def _public_ticker_detail_data(ticker: str) -> dict[str, Any] | None:
         lambda: {"detail": _ratified_detail(ticker)},
     )
     detail = payload.get("detail")
+    if detail is None and _shared_stock_coverage(ticker):
+        _invalidate_public_screen_data("ticker-detail", ticker)
+        detail = _ratified_detail(ticker)
     return dict(detail) if isinstance(detail, dict) else None
 
 
@@ -9015,6 +9141,9 @@ def _public_ticker_page_data(ticker: str) -> dict[str, Any]:
         }
 
     payload = dict(_public_screen_data("ticker", ticker, build))
+    if not payload.get("found") and _shared_stock_coverage(ticker):
+        _invalidate_public_screen_data("ticker", ticker)
+        payload = build()
     if payload.get("found"):
         payload["comments"] = comments_for_ticker(ticker)
         payload["comment_count"] = comment_count_for_ticker(ticker)
@@ -9229,11 +9358,19 @@ async def screen_stock_quote(ticker: str, request: Request) -> dict[str, Any]:
 
     enforce_rate(request, "ticker-quote", limit=60, seconds=60)
     normalized = _clean_ticker(ticker)
-    if not _known_ticker(normalized):
+    coverage = _shared_stock_coverage(normalized)
+    if not coverage and not _known_ticker(normalized):
         raise HTTPException(404, "Ticker not found")
     current = await run_in_threadpool(ticker_quote, normalized)
     if not current or current.get("price") is None:
         raise HTTPException(404, "Price pending")
+    if coverage:
+        with connection() as db:
+            assessed = db.execute(
+                "SELECT 1 FROM scan_snapshots WHERE ticker=? LIMIT 1", (normalized,)
+            ).fetchone()
+        if not assessed:
+            current = {**current, **_shared_stock_quote_fields(current)}
     item = row(
         "stocks",
         {
@@ -9271,7 +9408,7 @@ async def ticker_chart_api(ticker: str, request: Request) -> JSONResponse:
 async def ticker_quote_api(ticker: str, request: Request) -> JSONResponse:
     enforce_rate(request, "ticker-quote", limit=60, seconds=60)
     normalized = _clean_ticker(ticker)
-    if not _known_ticker(normalized):
+    if not (_known_ticker(normalized) or _shared_stock_coverage(normalized)):
         raise HTTPException(404, "Ticker not found")
     quote = await run_in_threadpool(ticker_quote, normalized)
     if quote is None:

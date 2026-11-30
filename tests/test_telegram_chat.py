@@ -235,6 +235,22 @@ def test_prefetch_looks_up_a_named_ticker(monkeypatch):
     assert "market" not in grounded
 
 
+def test_an_addressed_ticker_search_requests_server_coverage(monkeypatch):
+    from runner_web import main, quotes, stock_coverage
+
+    monkeypatch.setattr(main, "_public_ticker_detail_data", lambda _: None)
+    monkeypatch.setattr(quotes, "market_mark", lambda symbol, *, refresh: None)
+
+    with connection() as database:
+        chat.prefetch_for(_parse(_update("$NEW-A is moving")), database)
+        assert stock_coverage.stock_lookup_status("NEW-A") is None
+        result = chat.prefetch_for(_parse(_update("look up new.a", mention=True)), database)
+
+    assert result["resolved_tickers"] == ["NEW-A"]
+    assert result["looked_up"][0]["stock_coverage"]["status"] == "pending"
+    assert stock_coverage.stock_lookup_status("NEW-A")["status"] == "pending"
+
+
 def test_prefetch_hands_over_the_board_when_no_ticker_is_named(monkeypatch):
     from runner_web import dash, telegram_chat
 
@@ -1021,6 +1037,21 @@ def test_only_stocks_with_a_page_are_linked():
             (1, "MSGM", "Motorsport Games", NOW.isoformat()),
         )
         assert chat.page_tickers(database, "$MSGM beats $BONK") == {"MSGM"}
+
+
+def test_only_verified_shared_stock_coverage_resolves_bare_tickers():
+    stamp = NOW.isoformat()
+    with connection() as database:
+        database.executemany(
+            "INSERT INTO stock_coverage(ticker,status,requested_at,updated_at,"
+            "next_lookup_at,next_quote_at) VALUES(?,?,?,?,?,?)",
+            [
+                ("FOUND", "covered", stamp, stamp, stamp, stamp),
+                ("WAITING", "pending", stamp, stamp, stamp, stamp),
+            ],
+        )
+        assert chat.resolve_tickers(database, "FOUND and WAITING") == ["FOUND"]
+        assert chat.page_tickers(database, "$FOUND and $WAITING") == {"FOUND"}
 
 
 def test_the_room_gets_a_formatted_reply(wired, monkeypatch):
