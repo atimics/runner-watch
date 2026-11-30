@@ -405,7 +405,7 @@ class YahooQuoteAdapter:
 
     def _previous_close(
         self, handle: Any, observed_at: datetime, warnings: list[str]
-    ) -> float | None:
+    ) -> tuple[float | None, date | None]:
         """Anchor the move to the regular close before the quote's Eastern date."""
 
         try:
@@ -426,7 +426,7 @@ class YahooQuoteAdapter:
                 and value is not None
                 and value > 0
             ):
-                return value
+                return value, None
         except Exception:
             pass
         try:
@@ -443,13 +443,15 @@ class YahooQuoteAdapter:
                     dates = dates.tz_convert(EASTERN)
                 prior = daily[dates.date < observed_at.astimezone(EASTERN).date()]
                 if not prior.empty:
-                    value = _quote_number(prior.sort_index()["Close"].iloc[-1])
+                    prior = prior.sort_index()
+                    value = _quote_number(prior["Close"].iloc[-1])
                     if value is not None and value > 0:
-                        return value
+                        stamp = pd.Timestamp(prior.index[-1])
+                        return value, (stamp.tz_convert(EASTERN) if stamp.tz else stamp).date()
         except Exception as exc:
             warnings.append(f"Yahoo regular close lookup failed: {type(exc).__name__}")
         warnings.append("Yahoo did not report a previous regular close")
-        return None
+        return None, None
 
     def fetch(
         self,
@@ -483,11 +485,15 @@ class YahooQuoteAdapter:
                 failed.append(symbol)
                 continue
             observed_at, values = print_row
+            previous_close, previous_close_date = self._previous_close(
+                handle, observed_at, warnings
+            )
             quotes.append(
                 Quote(
                     symbol=symbol,
                     observed_at=observed_at,
-                    previous_close=self._previous_close(handle, observed_at, warnings),
+                    previous_close=previous_close,
+                    previous_close_date=previous_close_date,
                     session=session_label(observed_at.astimezone(EASTERN)),
                     **values,
                 )

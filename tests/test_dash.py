@@ -696,6 +696,8 @@ def test_lookup_keeps_the_quote_fields_together_and_updates_age_text(monkeypatch
             "change_pct": change,
             "previous_close": 0.8165,
             "previous_close_basis": "regular_session",
+            "previous_close_as_of": "2026-11-05T21:00:00+00:00",
+            "previous_close_status": "settled" if change is not None else "unsettled",
             "observed_at": "2026-11-07T00:59:00+00:00",
             "age_seconds": 36300,
             "source": "quote",
@@ -716,6 +718,15 @@ def test_lookup_keeps_the_quote_fields_together_and_updates_age_text(monkeypatch
     assert looked["risks"] == ["quote is about 605m old", "Thin float"]
     assert looked["assessment_as_of"] == current["captured_at"]
     assert current["risks"][0] == "quote is about 187m old"
+    from runner_web.dash_research import render_quote_tags
+
+    annotated, missing = render_quote_tags("[move:OCGN]", {"ticker:OCGN": looked})
+    if change is None:
+        assert missing == ["OCGN"]
+    else:
+        assert not missing
+        assert "+14.05%" in annotated and "stale historical" in annotated
+        assert "2026-11-05 21:00 UTC" in annotated
 
 
 def test_off_board_share_class_resolves_from_quote_store_and_compares_second_feed(monkeypatch):
@@ -726,6 +737,17 @@ def test_off_board_share_class_resolves_from_quote_store_and_compares_second_fee
     monkeypatch.setattr(telegram_chat, "_utc", lambda: NOW)
     monkeypatch.setattr(quotes, "_utc", lambda at=None: at or NOW)
     with connection() as database:
+        old_scan = (NOW - timedelta(hours=2)).isoformat()
+        database.execute(
+            """
+            INSERT INTO scan_runs(
+                id,mode,label,feature_schema_version,requested_symbols,liquid_symbols,
+                scanned_symbols,candidate_rows,failed_symbols_json,warnings_json,
+                started_at,finished_at,captured_at
+            ) VALUES('stale-board','penny','test','test',1,1,1,1,'[]','[]',?,?,?)
+            """,
+            (old_scan, old_scan, old_scan),
+        )
         quotes._save_quote(
             database,
             "BRK-B",
@@ -753,6 +775,8 @@ def test_off_board_share_class_resolves_from_quote_store_and_compares_second_fee
     assert row["price_source"] == "yahoo" and row["quote_confidence"] == "corroborated"
     assert row["quote_day_dollar_volume_estimate_usd"] == 5214000
     assert row["change_pct"] == 0.27
+    assert row["board_freshness"]["as_of"] == old_scan
+    assert row["quote_reconciliation"] == "Scanner board stale; ticker quote fresh."
     tagged, missing = render_quote_tags("[quote:BRK.B]", {"ticker:BRK-B": row})
     assert not missing
     assert "$BRK-B $521.4" in tagged and "yahoo · fresh · corroborated" in tagged
@@ -891,6 +915,10 @@ def test_closed_board_carries_each_quotes_time_and_age(monkeypatch):
                     "ticker": "KDK",
                     "price": 1.28,
                     "change_pct": 34.58,
+                    "previous_close": 0.9511,
+                    "previous_close_basis": "regular_session",
+                    "previous_close_as_of": "2026-11-05T21:00:00+00:00",
+                    "previous_close_status": "settled",
                     "quote_time": quoted_at,
                     "mark_source": "quote",
                 }
@@ -1224,6 +1252,33 @@ def test_unresolved_halts_survive_an_empty_feed_and_the_weekend():
     assert result["resolution_policy"] == "A missing feed entry is not a recorded resume"
 
 
+def test_a_split_disclosure_is_linked_without_inventing_a_resume(monkeypatch):
+    from runner_web import dash_sources, nasdaq_halts
+
+    _seed_halts(_halt_item("TDIC", "10:50:00", "T1"))
+    filing = {
+        "source": "sec",
+        "published_at": NOW.isoformat(),
+        "accession": "a",
+        "title": "8-K: Stock split",
+        "source_url": "https://www.sec.gov/example.htm",
+    }
+    monkeypatch.setattr(dash_sources, "list_sources", lambda *_a, **_k: {"sources": [filing]})
+    monkeypatch.setattr(
+        dash_sources,
+        "read_source",
+        lambda *_a: {
+            "passages": [{"text": "A reverse stock split will become effective on Monday."}],
+        },
+    )
+
+    nasdaq_halts.refresh_halt_splits(at=NOW)
+
+    halt = dash.recent_halts(at=NOW)[0]["halts"][0]
+    assert halt["corporate_actions"][0]["source_url"] == filing["source_url"]
+    assert halt["resolution"]["resume_at"] is None and halt["resolution"]["feed_gap"]
+
+
 def test_halt_first_seen_survives_reason_and_resume_updates():
     for reason, resume, collected_at in (
         ("T1", "", "2026-09-11T14:01:00+00:00"),
@@ -1419,24 +1474,22 @@ def test_dash_sees_live_games_whats_next_with_the_pregame_lean_and_finals():
     (live,) = sports["live"]
     assert live["score"] == "CHC 2, NYM 3"
     assert live["status"] == "Top 6th"
-    assert live["model"]["lean"] == "New York Mets"
+    assert live["model"]["lean"] == "pass"
     (upcoming,) = sports["up_next"]
     assert upcoming["matchup"] == "CHC at NYM"
     assert "score" not in upcoming
     assert upcoming["model"] == {
         "home_win_pct": 59.0,
-        "signal": "lean",
-        "lean": "New York Mets",
-        "market_home_win_pct": 55.0,
-        "edge_pct": 4.0,
+        "signal": "pass",
+        "lean": "pass",
         "observed_at": (NOW - timedelta(minutes=5)).isoformat(),
-        "market_disagreement_home_pp": 4.0,
+        "market_basis_status": "comparison as of publication unavailable",
     }
     assert sports["finals"][0]["score"] == "CHC 7, NYM 1"
     assert sports["model_record"]["settled"] == 0
 
 
-def test_dash_sports_grades_the_pregame_lean_with_its_observed_line():
+def test_dash_sports_discloses_legacy_comparison_without_a_frozen_price():
     start = NOW - timedelta(hours=4)
     seen = start - timedelta(minutes=10)
     _seed_game("mlb:done", "post", start, 3, 4, "Final")
@@ -1458,14 +1511,14 @@ def test_dash_sports_grades_the_pregame_lean_with_its_observed_line():
         )
     sports = dash.sports_now(at=NOW, league="mlb")
     (final,) = sports["finals"]
-    assert final["model"]["lean"] == "New York Mets" and final["model"]["result"] == "win"
+    assert final["model"]["lean"] == "pass" and "result" not in final["model"]
     assert final["market_line"]["home_odds"] == -110
     assert final["market_line"]["observed_at"] == seen.isoformat()
     ledger = sports["model_record"]
     assert ledger["wins"] == 1 and ledger["priced"] == 0
     assert ledger["roi_pct"] is None
     assert ledger["historical_price_estimate"]["priced"] == 1
-    assert ledger["historical_price_estimate"]["roi_pct"] == 90.9
+    assert ledger["historical_price_estimate"]["roi_pct"] is None
 
 
 def test_an_unknown_league_is_named_rather_than_empty():
@@ -1542,6 +1595,30 @@ def test_young_pool_uses_a_full_shorter_window_and_displays_liquidity():
     assert row["change_24h_pct"] is None and row["change_24h_basis"] is None
     assert row["change_window"] == "1h" and row["change_window_pct"] == 4
     assert row["liquidity_usd"] == 25000
+
+
+def test_a_low_activity_pool_cannot_publish_zero_as_a_flat_move():
+    from runner_web.memecoins import _quote_display
+
+    quote = {
+        "id": "coin-a",
+        "symbol": "A",
+        "price": 0.000003388,
+        "volume_24h": 3.38,
+        "market_cap": None,
+        "pool_address": "pool-a",
+        "liquidity_usd": 4980,
+        "observed_at": NOW.isoformat(),
+        "pool_created_at": (NOW - timedelta(days=2)).isoformat(),
+        "change_24h": 0,
+    }
+    row = dash._coin(_quote_display(quote, NOW.isoformat(), NOW))
+    assert row["trade_sampling_status"] == "insufficient_trades"
+    assert row["change_24h_pct"] is None
+    active = {**quote, "volume_24h": 5000, "buys_24h": 12, "sells_24h": 8}
+    row = dash._coin(_quote_display(active, NOW.isoformat(), NOW))
+    assert row["trade_sampling_status"] == "flat"
+    assert row["change_24h_pct"] == 0
 
 
 def test_a_disabled_memecoin_feed_says_so(monkeypatch):

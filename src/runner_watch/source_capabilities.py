@@ -111,6 +111,7 @@ _CAPABILITY_BY_FEED = {
     "document": "filings",
     "company_facts": "fundamentals",
     "trade_halts": "market_events",
+    "corporate_actions": "market_events",
     "news_search": "news",
     "reddit_trends": "social",
     "social_search": "social",

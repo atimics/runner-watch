@@ -51,7 +51,9 @@ from runner_web.sports_identity import participants_ready
 from runner_web.sports_markets import event_readings, refresh_prediction_markets
 
 MODEL_VERSION = "team-form-v1"
-DASH_SIGNAL_RULE_VERSION = "no-vig-gap-v1"
+DASH_SIGNAL_RULE_VERSION = "no-vig-gap-v2"
+MINIMUM_MODEL_ROI_GAMES = 30
+DECISION_QUOTE_MAX_AGE = timedelta(minutes=15)
 SOURCE = "espn"
 FEED = "sports_scoreboard_preview"
 HISTORY_FEED = "sports_scoreboard_history"
@@ -1510,6 +1512,18 @@ def _store_bookmaker_moneylines(
         )
 
 
+def decision_quote_current(published_at, source_at) -> bool:
+    try:
+        lag = _parse_time(published_at) - _parse_time(source_at)
+    except (TypeError, ValueError):
+        return False
+    return timedelta(0) <= lag <= DECISION_QUOTE_MAX_AGE
+
+
+def model_roi(units: float, priced: int) -> float | None:
+    return round(100 * units / priced, 1) if priced >= MINIMUM_MODEL_ROI_GAMES else None
+
+
 def _pregame_decision_receipt(database, event, prediction, timestamp):
     """Freeze the exact comparison and a separately observed bookmaker offer."""
     decision_time = _parse_time(timestamp)
@@ -1520,7 +1534,7 @@ def _pregame_decision_receipt(database, event, prediction, timestamp):
     if prediction["home_market_probability"] is not None:
         provider = event.get("odds_provider") or SOURCE
         source_at = event.get("odds_source_updated_at") or timestamp
-        if _parse_time(source_at) <= decision_time:
+        if decision_quote_current(timestamp, source_at):
             snapshot = database.execute(
                 "SELECT id,observed_at FROM sports_odds_snapshots "
                 "WHERE event_id=? AND provider=? AND sportsbook=? AND observed_at<=? "
@@ -1551,7 +1565,7 @@ def _pregame_decision_receipt(database, event, prediction, timestamp):
         timely = [
             row
             for row in books
-            if _parse_time(row["source_updated_at"] or row["observed_at"]) <= decision_time
+            if decision_quote_current(timestamp, row["source_updated_at"] or row["observed_at"])
         ]
         recent = _fresh_bookmaker_items(timely, decision_time)
         priceable = [row for row in recent if _american_profit(row[f"{side}_odds"]) is not None]
@@ -1824,7 +1838,17 @@ def store_events(events: list[dict[str, Any]], observed_at: datetime | None = No
             _store_bookmaker_moneylines(database, event, timestamp)
             if not participants_ready(event):
                 continue
-            prediction = predict_event(event)
+            reference_at = event.get("odds_source_updated_at") or timestamp
+            comparison_event = event
+            if event.get("status") == "pre" and not decision_quote_current(timestamp, reference_at):
+                comparison_event = {
+                    **event,
+                    "home_odds": None,
+                    "away_odds": None,
+                    "market_is_consensus": False,
+                    "market_book_count": 0,
+                }
+            prediction = predict_event(comparison_event)
             input_state_hash = _input_hash(event, prediction)
             previous_prediction = database.execute(
                 """
@@ -3456,13 +3480,10 @@ def _build_model_alpha(league: str) -> dict[str, Any]:
                    p.id AS prediction_id,p.model_version,p.input_hash,
                    p.observed_at AS prediction_observed_at,
                    p.home_probability,p.away_probability,p.selection,p.signal,p.edge,
-                   p.home_market_probability AS model_market_probability,
+                   p.decision_receipt_json AS model_receipt,
                    ep.id AS edge_prediction_id,ep.observed_at AS edge_observed_at,
                    ep.selection AS edge_selection,ep.signal AS edge_signal,ep.edge AS edge_value,
-                   ep.home_market_probability AS edge_home_market_probability,
-                   ep.away_market_probability AS edge_away_market_probability,
-                   eo.home_odds AS edge_home_odds,eo.away_odds AS edge_away_odds,
-                   eo.sportsbook AS edge_sportsbook,
+                   ep.decision_receipt_json AS edge_receipt,
                    co.home_odds AS close_home_odds,co.away_odds AS close_away_odds
             FROM sports_events e
             JOIN sports_predictions p ON p.id=(
@@ -3477,12 +3498,6 @@ def _build_model_alpha(league: str) -> dict[str, Any]:
                   AND p3.signal IN ('lean','watch')
                   AND p3.selection IN ('home','away')
                 ORDER BY p3.observed_at,p3.id LIMIT 1
-            )
-            LEFT JOIN sports_odds_snapshots eo ON eo.id=(
-                SELECT o1.id FROM sports_odds_snapshots o1
-                WHERE o1.event_id=e.id AND ep.observed_at IS NOT NULL
-                  AND o1.observed_at<=ep.observed_at
-                ORDER BY o1.observed_at DESC,o1.id DESC LIMIT 1
             )
             LEFT JOIN sports_odds_snapshots co ON co.id=(
                 SELECT o2.id FROM sports_odds_snapshots o2
@@ -3524,7 +3539,12 @@ def _build_model_alpha(league: str) -> dict[str, Any]:
         correct += int(model_won)
         brier = (home_probability - int(home_won)) ** 2
         brier_total += brier
-        market_probability = _number(row.get("model_market_probability"))
+        reference = json.loads(row.get("model_receipt") or "{}").get("reference") or {}
+        market_probability = (
+            _number(reference.get("home_probability"))
+            if decision_quote_current(row["prediction_observed_at"], reference.get("source_as_of"))
+            else None
+        )
         if market_probability is not None and 0 <= market_probability <= 1:
             paired_games += 1
             paired_model_brier += brier
@@ -3539,14 +3559,19 @@ def _build_model_alpha(league: str) -> dict[str, Any]:
         edge_result: str | None = None
         edge_odds: int | None = None
         edge_clv: float | None = None
-        if row.get("edge_prediction_id") and edge_selection in {"home", "away"}:
+        edge_receipt = json.loads(row.get("edge_receipt") or "{}")
+        edge_reference = edge_receipt.get("reference") or {}
+        comparable = decision_quote_current(
+            row["edge_observed_at"], edge_reference.get("source_as_of")
+        )
+        if comparable and edge_selection in {"home", "away"}:
             edge_calls += 1
             selected_won = home_won if edge_selection == "home" else not home_won
             edge_wins += int(selected_won)
             edge_result = "win" if selected_won else "loss"
-            edge_odds = (
-                row.get("edge_home_odds") if edge_selection == "home" else row.get("edge_away_odds")
-            )
+            offer = edge_receipt.get("offer") or {}
+            if decision_quote_current(row["edge_observed_at"], offer.get("source_as_of")):
+                edge_odds = offer.get("odds")
             profit = _american_profit(int(edge_odds)) if edge_odds is not None else None
             if profit is None:
                 result_units = None
@@ -3558,7 +3583,9 @@ def _build_model_alpha(league: str) -> dict[str, Any]:
             close_home, close_away = no_vig_probabilities(
                 row.get("close_home_odds"), row.get("close_away_odds")
             )
-            entry_market = _number(row.get(f"edge_{edge_selection}_market_probability"))
+            entry_market = _number(edge_reference.get("home_probability"))
+            if entry_market is not None and edge_selection == "away":
+                entry_market = 1 - entry_market
             close_market = close_home if edge_selection == "home" else close_away
             if entry_market is not None and close_market is not None:
                 edge_clv = round((close_market - entry_market) * 100, 2)
@@ -3640,7 +3667,8 @@ def _build_model_alpha(league: str) -> dict[str, Any]:
                 "label": label,
                 "calls": len(results),
                 "wins": sum(won for won, _ in results),
-                "roi": round(sum(graded) / len(graded) * 100, 1) if graded else None,
+                "priced": len(graded),
+                "roi": model_roi(sum(graded), len(graded)),
             }
         )
 
@@ -3679,8 +3707,11 @@ def _build_model_alpha(league: str) -> dict[str, Any]:
         "edge_losses": edge_calls - edge_wins,
         "edge_accuracy": round(edge_wins / edge_calls * 100, 1) if edge_calls else None,
         "edge_graded": edge_graded,
-        "edge_units": round(edge_return_units, 2) if edge_graded else None,
-        "edge_roi": round(edge_return_units / edge_graded * 100, 1) if edge_graded else None,
+        "edge_units": round(edge_return_units, 2)
+        if edge_graded >= MINIMUM_MODEL_ROI_GAMES
+        else None,
+        "edge_roi": model_roi(edge_return_units, edge_graded),
+        "minimum_priced_for_roi": MINIMUM_MODEL_ROI_GAMES,
         "average_clv_pct": round(sum(clv_values) / len(clv_values), 2) if clv_values else None,
         "clv_calls": len(clv_values),
         "history": [point["rate"] for point in history_points[-ALPHA_HISTORY_POINTS:]],

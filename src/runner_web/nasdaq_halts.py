@@ -3,7 +3,7 @@ from __future__ import annotations
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -195,3 +195,87 @@ def refresh_trade_halts(
     )
     run_id = record_source_batch(SourceBatch(fetch=fetch, market_events=events))
     return {"run_id": run_id, "events": len(events), "status": fetch.status}
+
+
+def refresh_halt_splits(*, at: datetime | None = None) -> None:
+    """Check approved SEC filings for split disclosures around a halt."""
+    import re
+
+    from runner_web.dash_sources import list_sources, read_source
+    from runner_web.db import connection
+    from runner_web.quotes import normalize_ticker
+
+    current = at or datetime.now(UTC)
+    stamp = current.isoformat()
+    with connection() as db:
+        tickers = db.execute(
+            """
+            SELECT h.ticker, MAX(h.event_at) AS last_halt FROM public_market_events h
+            LEFT JOIN worker_state s ON s.key = 'halt_splits:' || h.ticker
+            WHERE h.event_type='trading_halt' AND h.event_at BETWEEN ? AND ?
+              AND (s.updated_at IS NULL OR s.updated_at<?)
+            GROUP BY h.ticker ORDER BY last_halt DESC LIMIT 6
+            """,
+            (
+                (current - timedelta(days=14)).isoformat(),
+                stamp,
+                (current - timedelta(hours=1)).isoformat(),
+            ),
+        ).fetchall()
+    for row in tickers:
+        ticker = normalize_ticker(row["ticker"])
+        if not ticker:
+            continue
+        listing = list_sources(ticker, at=current)
+        since = (datetime.fromisoformat(row["last_halt"]) - timedelta(days=3)).isoformat()
+        filings = [
+            ref
+            for ref in listing.get("sources", [])
+            if ref["source"] == "sec"
+            and ref.get("published_at")
+            and since <= ref["published_at"] <= stamp
+            and ref["title"].startswith(("8-K:", "8-K/A:", "6-K:", "6-K/A:"))
+        ]
+        for ref in filings[:6]:
+            read = read_source(ref, "reverse stock share split effective")
+            passage = next(
+                (
+                    reading["text"]
+                    for reading in read.get("passages", [])
+                    if re.search(
+                        r"\breverse[- ](?:stock[- ]|share[- ])?split\b", reading["text"], re.I
+                    )
+                    and re.search(
+                        r"\b(effective|implemented|began|commenced)\b", reading["text"], re.I
+                    )
+                ),
+                None,
+            )
+            if passage is None:
+                continue
+            published = datetime.fromisoformat(ref["published_at"].replace("Z", "+00:00"))
+            url = ref["source_url"]
+            event = MarketEvent(
+                event_id=f"{ticker}:split:{ref['accession']}",
+                ticker=ticker,
+                event_type="reverse_split_disclosure",
+                event_at=published,
+                published_at=published,
+                status="issuer_disclosure",
+                source_url=url,
+                payload={"action_type": "reverse split disclosure", "accession": ref["accession"]},
+            )
+            fetch = SourceFetch.success(
+                source="sec",
+                feed="corporate_actions",
+                locator=url,
+                started_at=current,
+                payload=event.payload,
+            )
+            record_source_batch(SourceBatch(fetch=fetch, market_events=(event,)))
+        with connection() as db:
+            db.execute(
+                "INSERT INTO worker_state(key,value,updated_at) VALUES(?,'',?) "
+                "ON CONFLICT(key) DO UPDATE SET updated_at=excluded.updated_at",
+                ("halt_splits:" + ticker, stamp),
+            )

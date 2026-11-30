@@ -758,6 +758,22 @@ def test_source_terms_keep_nearby_qualifications():
     assert result["partial"] is True
 
 
+def test_source_read_covers_distinct_terms_and_can_page_the_stored_text():
+    store_source(
+        text="<html><p>Opening statement.</p><p>Restatement of prior results.</p>"
+        "<p>Appendix introduction.</p><p>More notes.</p>"
+        "<p>Trading suspension begins on Monday.</p><p>Closing statement.</p></html>"
+    )
+    ref = dash_sources.list_sources("TEST")["sources"][0]
+    result = dash_sources.read_source(ref, "restatement suspension")
+    assert {2, 5} <= set(result["coverage"]["returned_passages"])
+    assert result["coverage"]["query_matching_passages"] == 2
+    assert result["coverage"]["total_passages"] == 6
+    page = dash_sources.read_source(ref, "", start_passage=3)
+    assert page["coverage"]["returned_passages"] == [3, 4, 5]
+    assert page["coverage"]["next_start_passage"] == 6
+
+
 def test_unavailable_source_can_retire_an_existing_view():
     dash_research.save_thesis(
         SCOPE, thesis(), {"ticker:TEST": {"price": 1}}, NOW - timedelta(hours=2)

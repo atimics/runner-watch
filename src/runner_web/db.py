@@ -4192,6 +4192,13 @@ def _migration_112_shared_stock_coverage(db: DatabaseConnection) -> None:
     )
 
 
+def _migration_113_quote_basis_and_shared_assessments(db: DatabaseConnection) -> None:
+    _ensure_column(db, "ticker_quotes", "previous_close_as_of TEXT")
+    _ensure_column(db, "ticker_quotes", "previous_close_status TEXT")
+    _ensure_column(db, "stock_coverage", "assessment_json TEXT")
+    _ensure_column(db, "stock_coverage", "next_assessment_at TEXT")
+
+
 MIGRATIONS = (
     Migration(1, "baseline", _migration_001_baseline),
     Migration(2, "topic_snapshots", _migration_002_topic_snapshots),
@@ -4311,6 +4318,9 @@ MIGRATIONS = (
     Migration(110, "dash_sports_decision_receipts", _migration_110_dash_sports_decision_receipts),
     Migration(111, "dash_story_pilot", _migration_111_dash_story_pilot),
     Migration(112, "shared_stock_coverage", _migration_112_shared_stock_coverage),
+    Migration(
+        113, "quote_basis_and_shared_assessments", _migration_113_quote_basis_and_shared_assessments
+    ),
 )
 
 

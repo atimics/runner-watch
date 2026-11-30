@@ -29,8 +29,9 @@ CHAT_INSTRUCTION = (
     "Answer the question asked. For casual chat, talk like a person. For a market question, "
     "give the most relevant finding and the uncertainty that changes its meaning. "
     "Expand the subject only when it helps. Use [quote:TICKER] or [quote:coin:ADDRESS] to attach "
-    "the time and freshness to a print. Use the provided [source:ID] and [macro:...] tags for "
-    "sources. Treat historical moves as historical. Put useful research in remember_thesis and "
+    "the time and freshness to a print. Use [move:TICKER] or [move:coin:ADDRESS] to attach "
+    "the comparison basis and freshness to a move. Cite with [source:ID] and [macro:...] tags. "
+    "Treat historical moves as historical. Put useful research in remember_thesis and "
     "keep the notebook and its review time private. A short take can stand on its own."
 )
 
@@ -61,6 +62,9 @@ ANALYST_INSTRUCTION = (
     "Cite passages with the returned [source:ID] marker, preserving dates and "
     "qualifications. Use [quote:TICKER] or [quote:coin:ADDRESS] for a price you post. "
     "The marker inserts the saved print, its as-of time, source and confidence. "
+    "Use [move:TICKER] or [move:coin:ADDRESS] for a published change. Only cite moves "
+    "with a settled comparison basis or a reported coin window. Preserve uncertainty "
+    "for unsampled pools. It is possible for a scanner board to be stale and a ticker quote fresh. "
     "A stale change is historical. A missing odds line or halt resume remains unknown. "
     "For a story, lead with what changed and why it matters, then give the strongest doubt "
     "and one check that would settle it. Keep a direct answer short. A filing establishes "
@@ -727,7 +731,7 @@ def render_quote_tags(text: str, evidence: dict[str, Any]) -> tuple[str, list[st
     missing = []
 
     def replace(match: re.Match) -> str:
-        subject = match[1]
+        tag, subject = match.groups()
         node = canonical_node(subject if subject.startswith("coin:") else "ticker:" + subject)
         quote = evidence.get(node) or {}
         observed = dash_schedule.stored_instant(
@@ -742,12 +746,35 @@ def render_quote_tags(text: str, evidence: dict[str, Any]) -> tuple[str, list[st
         confidence = str(quote.get("quote_confidence") or "uncorroborated").replace("_", " ")
         freshness = quote.get("quote_freshness") or ("stale" if quote.get("stale") else "fresh")
         label = "$" + node[7:] if node.startswith("ticker:") else quote.get("symbol") or subject[5:]
+        if tag == "move":
+            coin = node.startswith("coin:")
+            current_key = "change_window_pct" if coin else "change_pct"
+            historical_key = "historical_" + current_key
+            current, historical = quote.get(current_key), quote.get(historical_key)
+            change = current if current is not None else historical
+            basis = quote.get("change_basis")
+            baseline = dash_schedule.stored_instant(quote.get("change_basis_as_of"))
+            if change is None or not basis or not (baseline or coin):
+                missing.append(subject)
+                return match[0]
+            move_at = dash_schedule.stored_instant(quote.get("change_as_of")) or observed
+            stamp = f"{baseline:%Y-%m-%d %H:%M} UTC" if baseline else "base print time unavailable"
+            window = f"{quote['change_window']} " if coin else ""
+            status = (
+                "stale historical"
+                if current is None and freshness == "stale"
+                else ("historical" if current is None else freshness)
+            )
+            return (
+                f"{label} {window}{change:+.2f}% ({move_at:%Y-%m-%d %H:%M} UTC · "
+                f"{source} · {status} · {basis.replace('_', ' ')} · {stamp})"
+            )
         return (
             f"{label} {amount} ({observed:%Y-%m-%d %H:%M} UTC · {source} · "
             f"{freshness.replace('_', ' ')} · {confidence})"
         )
 
-    return re.sub(r"\[quote:([^\]\s]{1,110})\]", replace, text), missing
+    return re.sub(r"\[(quote|move):([^\]\s]{1,110})\]", replace, text), missing
 
 
 def _bound_reply(text: str, limit: int = 3500) -> str:
@@ -1137,6 +1164,7 @@ def _run_research(
                     elif (
                         "[source:" in raw_text
                         or "[quote:" in raw_text
+                        or "[move:" in raw_text
                         or "[macro:" in raw_text
                         or references
                     ) and text != rendered:
@@ -1357,6 +1385,11 @@ def _run_research(
                                     dash_sources.read_source,
                                     reference,
                                     str(args.get("question") or ""),
+                                    **(
+                                        {"start_passage": args["start_passage"]}
+                                        if args.get("start_passage") is not None
+                                        else {}
+                                    ),
                                 ),
                             )
                             evidence["source:" + identity] = output

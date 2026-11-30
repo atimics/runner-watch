@@ -402,6 +402,26 @@ def test_only_coins_passing_the_free_standards_cost_a_read():
     assert rpc.calls.count("getTokenAccounts") == 1
 
 
+def test_an_explicit_lookup_checks_authorities_and_holders_on_a_thin_pool(monkeypatch):
+    from runner_web import memecoin_ratify
+
+    coin = row(liquidity_usd=4000, pool_created_at=AT.isoformat())
+    monkeypatch.setattr(
+        memecoin_ratify,
+        "mint_controls",
+        lambda mints, *_a, **_k: {
+            mint: {**CLEAN, "mint_authority": WALLET, "clean": False} for mint in mints
+        },
+    )
+    monkeypatch.setattr(memecoin_ratify, "top10_share", lambda *_a, **_k: 44.0)
+    ratify_rows([coin], {}, vaults={}, bundled=set(), rpc=FakeRpc(), at=AT, requested={MINT})
+    checks = coin["trading_checks"]
+    assert checks["mint_authority_active"] is True and checks["freeze_authority_active"] is False
+    assert checks["top10_holder_pct"] == 44
+    assert not coin["ratification"]["ratified"]
+    assert coin["ratification"]["unchecked"] > 0
+
+
 def test_a_spent_budget_keeps_the_answers_already_saved():
     from runner_web.helius_discovery import _encode
     from runner_web.memecoin_evidence import CreditBudgetReached
