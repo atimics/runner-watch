@@ -169,6 +169,48 @@ def test_ca_in_group_enters_queue_during_quiet_attention(monkeypatch):
     assert CA in _queue()
 
 
+def test_nft_question_gets_a_verified_wallet_reply_without_queueing_or_model(monkeypatch):
+    from runner_web import main, solana_wallet_lookup
+    from runner_web.telegram import TelegramConfig
+    from tests.test_solana_wallet_lookup import NFT, chain
+
+    sent = []
+    monkeypatch.setattr(main, "_telegram_identity", lambda: (BOT, BOT_ID))
+    monkeypatch.setattr(
+        main, "telegram_config_from_env", lambda: TelegramConfig("token", str(CHAT))
+    )
+    monkeypatch.setattr(
+        main, "send_telegram_reply", lambda *args, **kwargs: sent.append((args, kwargs))
+    )
+    monkeypatch.setattr(solana_wallet_lookup, "_read", chain)
+    with connection() as database:
+        telegram_chat.record_update(
+            database,
+            _update(
+                f"Can you check the Phantom wallet holding this NFT? {NFT}\n"
+                "What happened to the wallet's balance?",
+                chat_type="private",
+            ),
+            NOW,
+        )
+    counts = main.run_telegram_chat(
+        lambda *_: pytest.fail("Wallet question used coin chat"), at=NOW
+    )
+    assert counts["replied"] == 1 and _queue() == {}
+    ((args, kwargs),) = sent
+    assert "0.003850974 SOL" in args[2] and "2 to 0.99 SOL" in args[2]
+    assert "outgoing SOL transfer" in args[2]
+    assert ">Solana transaction</a>" in kwargs["html"]
+    assert "Open the coin page" not in kwargs["html"]
+
+
+def test_wallet_explorer_links_route_separately_from_coin_intake():
+    message = _parse(_update("What changed?", chat_type="private"))
+    assert message.wallet_subjects == ()
+    parsed = _parse(_update(f"https://solscan.io/account/{CA}", chat_type="private"))
+    assert parsed.addresses == () and parsed.wallet_subjects == (CA,)
+
+
 def test_burst_limit_is_reported_and_shared_lookup_stays_bounded():
     addresses = [_encode(bytes([i]) * 32) for i in range(1, 7)]
     for address in addresses[:5]:

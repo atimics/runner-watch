@@ -625,6 +625,8 @@ WORLD_NODES = (
     "sports:<league>",
     "memecoins",
     "coin:<contract address or id>",
+    "solana:<address>",
+    "wallet:<address>",
     "report:pre",
     "report:post",
     "ticker:<SYM>",
@@ -1799,6 +1801,10 @@ def dash_expand(node: str | None) -> dict[str, Any]:
     if key.startswith("coin:"):
         # Solana addresses are case sensitive, so read them from the original text.
         return coin_detail(str(node).strip().split(":", 1)[1])
+    if key.startswith(("solana:", "wallet:")):
+        from runner_web.solana_wallet_lookup import lookup_solana
+
+        return lookup_solana(str(node).partition(":")[2].strip(), history=key.startswith("wallet:"))
     if key.startswith("report"):
         which = key.split(":", 1)[1].strip() if ":" in key else None
         return session_report(which or None)

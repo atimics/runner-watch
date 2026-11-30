@@ -133,8 +133,20 @@ ADDRESS_PATTERN = re.compile(
     r"(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{32,44}(?![1-9A-HJ-NP-Za-km-z])"
 )
 ADDRESS_TAIL_PATTERN = re.compile(r"[,.;:!?)]*[ \t]*")
+SOLANA_EXPLORER_LINK = re.compile(
+    r"https://solscan\.io/(?:tx/[1-9A-HJ-NP-Za-km-z]{64,88}|"
+    r"account/[1-9A-HJ-NP-Za-km-z]{32,44})(?![A-Za-z0-9_/?#=&%-])"
+)
 REPLY_TOKEN_PATTERN = re.compile(
-    ADDRESS_PATTERN.pattern + "|" + TICKER_PATTERN.pattern + "|" + BARE_TICKER_PATTERN.pattern
+    "|".join(
+        pattern.pattern
+        for pattern in (
+            SOLANA_EXPLORER_LINK,
+            ADDRESS_PATTERN,
+            TICKER_PATTERN,
+            BARE_TICKER_PATTERN,
+        )
+    )
 )
 
 
@@ -189,6 +201,12 @@ def format_reply(
     cursor = 0
     for match in REPLY_TOKEN_PATTERN.finditer(text):
         token = match.group(0)
+        if SOLANA_EXPLORER_LINK.fullmatch(token):
+            label = "Solana transaction" if "/tx/" in token else "Solana account"
+            parts.append(html.escape(text[cursor : match.start()]))
+            parts.append(f'<a href="{token}">{label}</a>')
+            cursor = match.end()
+            continue
         if ADDRESS_PATTERN.fullmatch(token):
             # The address gets a line of its own, keeping the punctuation that
             # ends its sentence.
@@ -261,6 +279,7 @@ class InboundMessage:
     coin_lookups: tuple[dict[str, Any], ...] = ()
     message_thread_id: int | None = None
     reply_text: str = ""
+    wallet_subjects: tuple[str, ...] = ()
 
 
 _DETAIL_REQUEST = re.compile(
@@ -301,7 +320,7 @@ def parse_update(
     if not isinstance(sender.get("id"), int) or sender.get("id") == bot_id:
         return None
 
-    from runner_web.dash_intake import extract_addresses, forward_source
+    from runner_web.dash_intake import extract_addresses, forward_source, wallet_subjects
 
     entities = message.get("entities") or message.get("caption_entities") or []
     addresses = extract_addresses(text, entities)
@@ -324,6 +343,11 @@ def parse_update(
         and replied["from"].get("id") == bot_id
     )
     sent_at = datetime.fromtimestamp(int(message.get("date") or 0), tz=UTC)
+    reply_text = (
+        str(replied.get("text") or replied.get("caption") or "")[:MAX_TEXT_CHARS]
+        if isinstance(replied, dict)
+        else ""
+    )
     return InboundMessage(
         update_id=int(payload.get("update_id") or 0),
         chat_id=int(chat.get("id")),
@@ -349,9 +373,8 @@ def parse_update(
         message_thread_id=message.get("message_thread_id")
         if message.get("is_topic_message")
         else None,
-        reply_text=str(replied.get("text") or replied.get("caption") or "")[:MAX_TEXT_CHARS]
-        if isinstance(replied, dict)
-        else "",
+        reply_text=reply_text,
+        wallet_subjects=wallet_subjects(text, entities, reply_text=reply_text),
     )
 
 
@@ -520,9 +543,13 @@ CHEETAH_PERSONA = (
     "Use plain text with short paragraphs for Telegram. Name stocks as $SYMBOL "
     "and coins by their full contract address. The room adds links and previews. "
     "A coin's identity comes from its address. Its name and symbol are unverified "
-    "labels. Submitted addresses enter the website's shared assessment queue. Use "
+    "labels. Submitted trading tokens enter the website's shared assessment queue. Use "
     "the assessment, RATi checks, freshness, and risks in looked_up_coins; describe "
     "queued data as pending. Forward labels identify the message's source. "
+    "For a wallet or NFT use solana:ADDRESS to identify it or wallet:ADDRESS for balance history. "
+    "The chain identifies the holder address. It does not identify their wallet app. "
+    "Use only verified SOL changes and transaction URLs. An empty archive response does not "
+    "show that a balance never changed. "
     "Answer when you have something to contribute, react when that fits, and choose "
     "hold when quiet is the useful choice. Respect a request to stop."
 )
@@ -578,6 +605,8 @@ TOOL_SCHEMA = (
             "Nodes: board, board:<page>, runners, events, halts, community, sector:<name>, "
             "macro, macro:rates, macro:inflation, macro:credit, macro:breadth, "
             "sports, sports:<league>, memecoins, coin:<contract address or id>, "
+            "solana:<address> for a wallet/NFT/token identity, wallet:<address> for native SOL "
+            "balance and recent transaction history (follows an NFT to its holder), "
             "report:pre, report:post, ticker:<SYM>. Expanding a ticker requests shared coverage."
         ),
         "parameters": {
@@ -781,7 +810,7 @@ def look_up_ticker(ticker: str, *, request_coverage: bool = False) -> dict[str, 
 def conversation_tickers(message: InboundMessage, database: Any) -> list[str]:
     """Resolve a stock follow-up within this speaker's recent conversation."""
 
-    if message.addresses or PREFETCH_LIMIT <= 0:
+    if message.addresses or message.wallet_subjects or PREFETCH_LIMIT <= 0:
         return []
     explicit = resolve_tickers(database, message.text)
     if explicit:
@@ -845,14 +874,16 @@ def prefetch_for(message: InboundMessage, database: Any) -> dict[str, Any]:
         "conversation_tickers": symbols,
         "looked_up": looked,
     }
-    if message.addresses:
+    if message.wallet_subjects:
+        grounded["solana_subjects"] = list(message.wallet_subjects)
+    if message.addresses and not message.wallet_subjects:
         from runner_web.dash import coin_detail
 
         grounded["looked_up_coins"] = list(message.coin_lookups) or [
             coin_detail(address) for address in message.addresses[:5]
         ]
         grounded["forwarded_source"] = message.source
-    if not looked and not message.addresses:
+    if not looked and not message.addresses and not message.wallet_subjects:
         try:
             from runner_web.dash import market_now, recent_runners
 
@@ -865,7 +896,13 @@ def prefetch_for(message: InboundMessage, database: Any) -> dict[str, Any]:
 
 def _requested_stock_lookup(message: InboundMessage) -> str:
     """Distinguish a direct lookup from a symbol inherited as context."""
-    if not message.addressed or message.addresses or message.forwarded or message.sender_is_bot:
+    if (
+        not message.addressed
+        or message.addresses
+        or message.wallet_subjects
+        or message.forwarded
+        or message.sender_is_bot
+    ):
         return ""
     match = STOCK_LOOKUP_PATTERN.fullmatch(message.text)
     if not match:
