@@ -387,6 +387,109 @@ def test_stock_search_opens_a_tracked_ticker_outside_the_pulse_board(board_clien
     assert "Try another search" not in response.text
 
 
+def test_exact_stock_search_adds_verified_quote_coverage_for_every_reader(
+    board_client, monkeypatch
+):
+    from runner_watch.universe import UniverseEntry
+    from runner_web import quotes, stock_coverage
+
+    monkeypatch.setattr(web_main, "_public_pulse_data", lambda **_: {"rows": [], "has_more": False})
+    monkeypatch.setattr(
+        web_main, "ticker_quote", lambda ticker, **_: quotes.ticker_quote(ticker, refresh=False)
+    )
+    ticker = "OFF-B"
+    link = "/stock/OFF-B"
+
+    assert board_client.get("/", params={"q": "$off.b", "suggest": "1"}).status_code == 200
+    assert board_client.get(link).status_code == 404
+    assert board_client.get(f"/api/t/{ticker}/quote").status_code == 404
+    assert stock_coverage.stock_lookup_status(ticker) is None
+
+    submitted = board_client.get("/", params={"q": "$off.b"})
+    assert f"Checking {ticker} for shared coverage" in submitted.text
+    assert stock_coverage.stock_lookup_status(ticker)["status"] == "pending"
+    assert link not in board_client.get("/?coverage=shared").text
+
+    at = web_main.now()
+    stock_coverage.refresh_stock_coverage(
+        at=at,
+        load_directory=lambda: ([UniverseEntry(ticker, "Off Board Holdings", "NYSE")], []),
+    )
+    with db.connection() as database:
+        quotes._save_quote(
+            database,
+            ticker,
+            {
+                "price": 31.5,
+                "observed_at": at.isoformat(),
+                "requested_at": at.isoformat(),
+                "status": "ok",
+                "source": "yahoo",
+            },
+        )
+        assert database.execute("SELECT COUNT(*) FROM stock_coverage").fetchone()[0] == 1
+
+    second_reader = TestClient(web_main.app)
+    try:
+        found = second_reader.get("/", params={"q": "off.b", "suggest": "1"})
+        assert f'href="{link}"' in found.text
+        shared = second_reader.get("/?coverage=shared")
+        assert f'href="{link}"' in shared.text
+        assert "Shared stock coverage" in shared.text
+        assert "Stock ranking pending" not in shared.text
+        assert f'href="{link}"' not in second_reader.get("/").text
+        detail = second_reader.get(link)
+        assert detail.status_code == 200
+        assert "Shared quote coverage" in detail.text and "$31.50" in detail.text
+        assert second_reader.get(f"/api/t/{ticker}/quote").json()["price"] == 31.5
+    finally:
+        second_reader.close()
+    assert not web_main._known_ticker(ticker)
+
+
+def test_a_company_name_search_does_not_request_a_symbol(board_client, monkeypatch):
+    from runner_web import stock_coverage
+
+    monkeypatch.setattr(
+        web_main,
+        "_stock_search_base",
+        lambda: {"rows": [{"ticker": "AAPL", "company": "Apple Inc."}]},
+    )
+    page = board_client.get("/", params={"q": "apple"})
+
+    assert 'href="/stock/AAPL"' in page.text
+    assert stock_coverage.stock_lookup_status("APPLE") is None
+
+
+def test_stale_shared_quote_keeps_its_time_and_hides_the_price(monkeypatch):
+    at = web_main.now()
+    monkeypatch.setattr(web_main, "now", lambda: at)
+    observed = (at - web_main.timedelta(hours=8)).isoformat()
+
+    result = web_main._shared_stock_quote_fields(
+        {"price": 31.5, "change_pct": 2.4, "quote_time": observed, "price_source": "yahoo"}
+    )
+
+    assert result == {
+        "price": None,
+        "change_pct": None,
+        "quote_time": observed,
+        "price_source": "yahoo",
+    }
+
+
+def test_selecting_a_stock_suggestion_has_an_explicit_origin_checked_request(board_client):
+    from runner_web import stock_coverage
+
+    path = "/api/stocks/PICK/coverage"
+    assert board_client.post(path).status_code == 403
+    assert stock_coverage.stock_lookup_status("PICK") is None
+    selected = board_client.post(path, headers={"Origin": web_main.APP_ORIGIN})
+    assert selected.status_code == 202
+    assert selected.json()["status"] == "pending"
+    assert stock_coverage.stock_lookup_status("PICK")["status"] == "pending"
+
+
 def test_screen_quote_and_chart_keep_provider_details_private(board_client, monkeypatch):
     secret = "private-provider-log"
     monkeypatch.setattr(web_main, "_known_ticker", lambda _: True)

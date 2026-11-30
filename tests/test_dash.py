@@ -954,6 +954,22 @@ def test_expand_reads_a_node_and_rejects_an_unknown_one():
     assert dash.dash_expand("ticker:NOPE").get("known") is False
 
 
+def test_deliberate_expand_queues_an_unverified_stock_without_fetching_a_quote(monkeypatch):
+    from runner_web import main, quotes, stock_coverage
+
+    reads = []
+    monkeypatch.setattr(main, "_public_ticker_detail_data", lambda _: None)
+    monkeypatch.setattr(quotes, "market_mark", lambda symbol, *, refresh: reads.append(refresh))
+
+    result = dash.dash_expand("ticker:$new.a")
+
+    assert result["known"] is False and result["quote_freshness"] == "unavailable"
+    assert result["stock_coverage"]["ticker"] == "NEW-A"
+    assert result["stock_coverage"]["status"] == "pending"
+    assert stock_coverage.stock_lookup_status("NEW-A")["status"] == "pending"
+    assert reads == [False]
+
+
 def test_recent_changes_reports_what_landed():
     with connection() as database:
         database.execute(

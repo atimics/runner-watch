@@ -4166,6 +4166,32 @@ def _migration_111_dash_story_pilot(db: DatabaseConnection) -> None:
     )
 
 
+def _migration_112_shared_stock_coverage(db: DatabaseConnection) -> None:
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS stock_coverage (
+            ticker TEXT PRIMARY KEY,
+            status TEXT NOT NULL CHECK(status IN ('pending','covered','unavailable','not_listed')),
+            name TEXT,
+            exchange TEXT,
+            source TEXT,
+            source_url TEXT,
+            requested_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            next_lookup_at TEXT NOT NULL,
+            last_quote_attempt_at TEXT,
+            next_quote_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS stock_coverage_due
+            ON stock_coverage(status,next_lookup_at,ticker);
+        CREATE INDEX IF NOT EXISTS stock_coverage_quote_due
+            ON stock_coverage(status,next_quote_at,ticker);
+        CREATE INDEX IF NOT EXISTS stock_coverage_recent
+            ON stock_coverage(status,requested_at DESC,ticker);
+        """
+    )
+
+
 MIGRATIONS = (
     Migration(1, "baseline", _migration_001_baseline),
     Migration(2, "topic_snapshots", _migration_002_topic_snapshots),
@@ -4284,6 +4310,7 @@ MIGRATIONS = (
     Migration(109, "release_sec_filing_queue", _migration_109_release_sec_filing_queue),
     Migration(110, "dash_sports_decision_receipts", _migration_110_dash_sports_decision_receipts),
     Migration(111, "dash_story_pilot", _migration_111_dash_story_pilot),
+    Migration(112, "shared_stock_coverage", _migration_112_shared_stock_coverage),
 )
 
 

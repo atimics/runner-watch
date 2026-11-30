@@ -1638,7 +1638,7 @@ def dash_world(at: datetime | None = None) -> dict[str, Any]:
 
 
 def dash_expand(node: str | None) -> dict[str, Any]:
-    """Drill into one node of the world. The one read verb the model gets."""
+    """Drill into one world node. A ticker lookup can request shared coverage."""
 
     key = str(node or "").strip().lower()
     if key in {"", "world", "all"}:
@@ -1682,5 +1682,5 @@ def dash_expand(node: str | None) -> dict[str, Any]:
             return {"error": "ticker node needs a symbol, e.g. ticker:MSGM"}
         from runner_web.telegram_chat import look_up_ticker
 
-        return look_up_ticker(symbol)
+        return look_up_ticker(symbol, request_coverage=True)
     return {"error": "unknown node", "nodes": list(WORLD_NODES)}
