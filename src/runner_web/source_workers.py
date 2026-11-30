@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from runner_web.congressional_disclosures import (
@@ -27,7 +27,7 @@ from runner_web.free_risk_sources import (
     free_legal_sources_enabled,
     refresh_free_legal_sources,
 )
-from runner_web.nasdaq_halts import refresh_trade_halts
+from runner_web.nasdaq_halts import refresh_halt_splits, refresh_trade_halts
 from runner_web.sec_delistings import refresh_delisting_notices
 
 LOG = logging.getLogger(__name__)
@@ -81,7 +81,7 @@ def extended_us_session_is_open(value: datetime | None = None) -> bool:
 
 
 async def trading_halt_worker() -> None:
-
+    next_actions = datetime.min.replace(tzinfo=UTC)
     while True:
         if trade_halts_enabled() and extended_us_session_is_open():
             try:
@@ -92,6 +92,13 @@ async def trading_halt_worker() -> None:
             except Exception as exc:
                 _state("trading_halts", str(exc))
                 LOG.warning("Nasdaq halt refresh failed: %s", exc)
+            current = datetime.now(UTC)
+            if current >= next_actions:
+                next_actions = current + timedelta(minutes=10)
+                try:
+                    await asyncio.to_thread(refresh_halt_splits, at=current)
+                except Exception:
+                    LOG.warning("Halt corporate actions refresh failed", exc_info=True)
         await asyncio.sleep(60)
 
 

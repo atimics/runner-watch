@@ -2047,21 +2047,34 @@ async def hot_quote_worker() -> None:
 
 
 async def shared_stock_coverage_worker() -> None:
-    from runner_web.stock_coverage import refresh_shared_stock_quotes, refresh_stock_coverage
+    from runner_web.stock_coverage import (
+        refresh_shared_stock_assessments,
+        refresh_shared_stock_quotes,
+        refresh_stock_coverage,
+    )
 
     await asyncio.sleep(15)
     while True:
         try:
             lookups = await run_in_threadpool(refresh_stock_coverage)
             current = now()
+            active = market_clock(current)["scanner_active"]
             quotes = await run_in_threadpool(
                 refresh_shared_stock_quotes,
                 at=current,
-                market_active=market_clock(current)["scanner_active"],
+                market_active=active,
+            )
+            assessments = await run_in_threadpool(
+                refresh_shared_stock_assessments,
+                at=current,
+                market_active=active,
             )
             worker_state(
                 "stock_coverage_last_refresh",
-                json.dumps({"lookups": lookups, "quotes": quotes}, separators=(",", ":")),
+                json.dumps(
+                    {"lookups": lookups, "quotes": quotes, "assessments": assessments},
+                    separators=(",", ":"),
+                ),
             )
             worker_state("stock_coverage_last_error", "")
         except asyncio.CancelledError:
@@ -4824,6 +4837,10 @@ def _apply_market_marks(
             quote_time=observed_at.isoformat(),
             mark_source="quote",
             price_source=mark.get("source"),
+            previous_close=mark.get("previous_close"),
+            previous_close_basis=mark.get("previous_close_basis"),
+            previous_close_as_of=mark.get("previous_close_as_of"),
+            previous_close_status=mark.get("previous_close_status"),
             mark_age_seconds=max(0, int((current - observed_at).total_seconds())),
         )
         upgraded += 1
@@ -5119,6 +5136,7 @@ def _pulse_data_uncached() -> dict[str, Any]:
             "filings": sum(filing_counts.get(row["ticker"], 0) for row in runner_rows),
         },
         "updated_at": market_updated_at,
+        "scanner_captured_at": str(latest_run["captured_at"]) if latest_run else None,
         "market_updated_at": market_updated_at,
         "flash_record": flash_record()["current_version"],
         "kols": predictor_scorecards(),
@@ -5183,6 +5201,10 @@ PUBLIC_PULSE_ROW_FIELDS = (
     "mark_source",
     "mark_age_seconds",
     "price_source",
+    "previous_close",
+    "previous_close_basis",
+    "previous_close_as_of",
+    "previous_close_status",
     "dollar_volume",
     "recent_dollar_volume",
     "average_dollar_volume",
@@ -8498,10 +8520,16 @@ def ticker_detail_data(ticker: str) -> dict[str, Any] | None:
             "source": "quiet",
         }
     if coverage:
+        from runner_web.stock_coverage import shared_assessment
+
         current.update(_shared_stock_quote_fields(ticker_quote(ticker, refresh=False)))
         if not events:
             current["score"] = None
         current["coverage_lookup"] = True
+        check = shared_assessment(coverage)
+        current["assessment_status"] = check["status"]
+        if check["status"] == "assessed":
+            current.update({key: value for key, value in check.items() if key != "status"})
     pressure = _market_trade_pressure(ticker)
     external = _external_event_context([dict(row) for row in external_rows])
     base_rates = {
@@ -12239,6 +12267,92 @@ def run_scan(mode: str = "penny") -> dict[str, Any]:
         return _run_scan(mode)
 
 
+def _stock_snapshot_risk(item, issuer, market_risk, risk_filing, catalyst, previous_state):
+    return assess_risk(
+        RiskInput(
+            setup_score=item.score,
+            price=item.price,
+            change_pct=item.change_pct,
+            momentum_5m_pct=item.momentum_5m_pct,
+            momentum_15m_pct=item.momentum_15m_pct,
+            vwap_position_pct=item.vwap_position_pct,
+            pullback_from_high_pct=item.pullback_from_high_pct,
+            close_location=item.close_location,
+            dollar_volume=item.dollar_volume,
+            recent_dollar_volume=item.recent_dollar_volume,
+            stale_minutes=item.stale_minutes,
+            drawdown_20d_pct=item.drawdown_20d_pct,
+            drawdown_90d_pct=item.drawdown_90d_pct,
+            drawdown_52w_pct=item.drawdown_52w_pct,
+            rebound_from_20d_low_pct=item.rebound_from_20d_low_pct,
+            filing_form=risk_filing.get("form") if risk_filing else None,
+            filing_sentiment=(risk_filing.get("sentiment") if risk_filing else None),
+            filing_kind=risk_filing.get("kind") if risk_filing else None,
+            active_halt=bool(market_risk.get("active_halt")),
+            reverse_split_count_1y=int(market_risk.get("reverse_split_count_1y") or 0),
+            shares_growth_pct=issuer.get("shares_growth_pct"),
+            cash_runway_months=issuer.get("cash_runway_months"),
+            current_ratio=issuer.get("current_ratio"),
+            debt_to_cash=issuer.get("debt_to_cash"),
+            issuer_data_available=bool(issuer.get("issuer_data_available")),
+            beneficial_ownership_pct=(
+                catalyst.get("beneficial_ownership_pct") if catalyst else None
+            ),
+            previous_trade_state=previous_state,
+        )
+    )
+
+
+def collect_shared_stock_assessments(tickers: list[str], at: datetime) -> dict[str, Any]:
+    from runner_watch.scanner import analyze_ticker, build_daily_profile
+
+    provider = recording_market_data(batch_size=len(tickers), timeout=10)
+    try:
+        daily = provider.daily(tickers).frames
+        intraday = provider.intraday(tickers).frames
+    finally:
+        provider.close()
+    items = {}
+    for ticker in daily.keys() & intraday.keys():
+        profile = build_daily_profile(ticker, daily[ticker], at)
+        if profile and (item := analyze_ticker(ticker, profile, intraday[ticker], at)):
+            items[ticker] = item
+    if not items:
+        return {}
+    symbols = sorted(items)
+    catalysts = recent_sec_catalysts(symbols)
+    filings = recent_sec_risks(symbols)
+    with connection() as database:
+        issuers = issuer_risk_contexts(database, symbols)
+        market = _stored_market_risk_contexts(database, symbols)
+        previous = _previous_trade_states(database, symbols)
+    collected = now()
+    output = {}
+    for ticker, item in items.items():
+        risk = _stock_snapshot_risk(
+            item,
+            issuers.get(ticker, {}),
+            market.get(ticker, {}),
+            filings.get(ticker),
+            catalysts.get(ticker),
+            previous.get(ticker),
+        )
+        output[ticker] = {
+            "status": "assessed",
+            "captured_at": iso(collected),
+            "assessment_quote_time": item.quote_time.isoformat(),
+            "trade_state": risk.trade_state,
+            "rug_level": risk.rug_level,
+            "relative_volume": item.relative_volume,
+            "dollar_volume": item.dollar_volume,
+            "average_dollar_volume": item.average_dollar_volume,
+            "momentum_15m_pct": item.momentum_15m_pct,
+            "signals": item.signals,
+            "risks": list(dict.fromkeys([*item.risks, *risk.risk_reasons])),
+        }
+    return output
+
+
 def _run_scan(mode: str = "penny") -> dict[str, Any]:
     config = SCAN_MODES.get(mode)
     if not config:
@@ -12351,38 +12465,8 @@ def _run_scan(mode: str = "penny") -> dict[str, Any]:
                 "active_risk_filing": risk_filing,
             }
             market_risk = market_risk_context.get(item.ticker, {})
-            risk = assess_risk(
-                RiskInput(
-                    setup_score=item.score,
-                    price=item.price,
-                    change_pct=item.change_pct,
-                    momentum_5m_pct=item.momentum_5m_pct,
-                    momentum_15m_pct=item.momentum_15m_pct,
-                    vwap_position_pct=item.vwap_position_pct,
-                    pullback_from_high_pct=item.pullback_from_high_pct,
-                    close_location=item.close_location,
-                    dollar_volume=item.dollar_volume,
-                    recent_dollar_volume=item.recent_dollar_volume,
-                    stale_minutes=item.stale_minutes,
-                    drawdown_20d_pct=item.drawdown_20d_pct,
-                    drawdown_90d_pct=item.drawdown_90d_pct,
-                    drawdown_52w_pct=item.drawdown_52w_pct,
-                    rebound_from_20d_low_pct=item.rebound_from_20d_low_pct,
-                    filing_form=risk_filing.get("form") if risk_filing else None,
-                    filing_sentiment=(risk_filing.get("sentiment") if risk_filing else None),
-                    filing_kind=risk_filing.get("kind") if risk_filing else None,
-                    active_halt=bool(market_risk.get("active_halt")),
-                    reverse_split_count_1y=int(market_risk.get("reverse_split_count_1y") or 0),
-                    shares_growth_pct=issuer.get("shares_growth_pct"),
-                    cash_runway_months=issuer.get("cash_runway_months"),
-                    current_ratio=issuer.get("current_ratio"),
-                    debt_to_cash=issuer.get("debt_to_cash"),
-                    issuer_data_available=bool(issuer.get("issuer_data_available")),
-                    beneficial_ownership_pct=(
-                        catalyst.get("beneficial_ownership_pct") if catalyst else None
-                    ),
-                    previous_trade_state=previous_states.get(item.ticker),
-                )
+            risk = _stock_snapshot_risk(
+                item, issuer, market_risk, risk_filing, catalyst, previous_states.get(item.ticker)
             )
             risk_factors = list(dict.fromkeys([*item.risks, *risk.risk_reasons]))
             values = {

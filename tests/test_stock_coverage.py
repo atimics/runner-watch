@@ -85,6 +85,35 @@ def test_fresh_sec_listing_is_added_for_all_readers_immediately():
     assert [item["ticker"] for item in found] == ["OFFB"]
 
 
+def test_shared_worker_assesses_a_looked_up_name_without_a_board_snapshot():
+    with db.connection() as database:
+        database.execute(
+            "INSERT INTO sec_companies(cik,ticker,name,exchange,refreshed_at) VALUES(?,?,?,?,?)",
+            (90001, "OFFB", "Off-board Industries", "NYSE", NOW.isoformat()),
+        )
+    requested = stock_coverage.request_stock_lookup("OFFB", at=NOW)
+    assert stock_coverage.shared_assessment(requested) == {"status": "pending"}
+
+    def collect(symbols, at):
+        assert symbols == ["OFFB"]
+        return {
+            "OFFB": {
+                "status": "assessed",
+                "captured_at": at.isoformat(),
+                "trade_state": "WATCH",
+                "rug_level": "HIGH",
+            }
+        }
+
+    assert stock_coverage.refresh_shared_stock_assessments(
+        at=NOW,
+        market_active=False,
+        collect=collect,
+    ) == {"requested": 1, "assessed": 1}
+    assessment = stock_coverage.shared_assessment(stock_coverage.stock_lookup_status("OFFB"))
+    assert assessment["trade_state"] == "WATCH" and assessment["rug_level"] == "HIGH"
+
+
 def test_only_complete_directory_absence_marks_a_symbol_not_listed():
     stock_coverage.request_stock_lookup("miss", at=NOW)
     stock_coverage.refresh_stock_coverage(

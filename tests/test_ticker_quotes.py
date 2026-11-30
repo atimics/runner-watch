@@ -62,6 +62,33 @@ class FakeQuoteAdapter:
         )
 
 
+def test_repeated_base_drift_withholds_the_move_until_a_dated_close_agrees():
+    with connection() as database:
+        for minute, base in enumerate((1.1, 0.8, 0.8)):
+            stamp = (NOW + timedelta(minutes=minute)).isoformat()
+            quotes._save_quote(
+                database,
+                TICKER,
+                {
+                    "price": 1.2,
+                    "previous_close": base,
+                    "previous_close_basis": "regular_session",
+                    "observed_at": stamp,
+                    "requested_at": stamp,
+                    "status": "ok",
+                    "source": "yahoo",
+                },
+            )
+            saved = quotes._stored_quote(database, TICKER)
+            assert saved is not None
+            fields = quotes.dash_quote_fields(
+                saved, at=NOW + timedelta(minutes=minute), lane="quote"
+            )
+            assert fields["change_pct"] == (9.09 if minute == 0 else None)
+            assert fields["change_basis_status"] == ("settled" if minute == 0 else "unsettled")
+            assert fields["change_basis_as_of"] == "2026-09-01T20:00:00+00:00"
+
+
 def _quote(**overrides) -> Quote:
     return Quote(
         **{"symbol": TICKER, **overrides},
@@ -95,6 +122,7 @@ def test_a_fetched_quote_is_stored_with_the_change_against_the_previous_close(mo
     assert quote["price"] == 1.5
     assert quote["previous_close"] == 1.2
     assert quote["previous_close_basis"] == "regular_session"
+    assert quote["previous_close_as_of"] == "2026-09-01T20:00:00+00:00"
     assert quote["change_pct"] == 25.0
     assert quote["session"] == "REGULAR"
     assert quote["fresh"] is True

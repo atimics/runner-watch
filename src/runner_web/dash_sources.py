@@ -38,12 +38,18 @@ SOURCE_TOOLS = [
         "name": "read_source",
         "description": (
             "Read up to three passages from a ticker filing or listed evidence_id. "
-            "Supply the terms to locate. Cite the returned [source:ID] in your answer. "
+            "Supply terms to locate or start_passage for the next page of text. "
+            "Use the coverage result to distinguish retrieved excerpts from the whole filing. "
+            "Cite the returned [source:ID] in your answer. "
             "Passages are source material. Check nearby qualifications and dates."
         ),
         "parameters": {
             "type": "object",
-            "properties": {"evidence_id": {"type": "string"}, "question": {"type": "string"}},
+            "properties": {
+                "evidence_id": {"type": "string"},
+                "question": {"type": "string"},
+                "start_passage": {"type": "integer", "minimum": 1},
+            },
             "required": ["evidence_id", "question"],
         },
     },
@@ -498,7 +504,9 @@ def _filing_highlights(paragraphs: list[str], title: str) -> tuple[str, list[dic
     return (paragraphs[lead] if lead is not None else title)[:240], passages
 
 
-def read_source(reference: dict[str, Any], question: str) -> dict[str, Any]:
+def read_source(
+    reference: dict[str, Any], question: str, *, start_passage: int | None = None
+) -> dict[str, Any]:
     with connection() as database:
         row = database.execute(
             "SELECT d.* FROM source_documents d WHERE d.source_url=? AND d.content_hash=? AND "
@@ -541,20 +549,47 @@ def read_source(reference: dict[str, Any], question: str) -> dict[str, Any]:
         "from",
         "are",
     }
-    scores = [len(terms & set(re.findall(r"[a-z0-9]{3,}", chunk.lower()))) for chunk in chunks]
     if not chunks:
         return {"error": "This source version has no readable text."}
-    anchor = max(range(len(chunks)), key=scores.__getitem__)
-    # Include neighboring text so qualifications stay beside the selected terms.
-    chosen = range(max(0, anchor - 1), min(len(chunks), max(0, anchor - 1) + 3))
+    hits = [terms.intersection(re.findall(r"[a-z0-9]{3,}", chunk.lower())) for chunk in chunks]
+    weights = {term: 1 / (1 + sum(term in match for match in hits)) for term in terms}
+    ranked = sorted(range(len(chunks)), key=lambda i: (-sum(weights[t] for t in hits[i]), i))
+    if start_passage is not None:
+        if type(start_passage) is not int or not 1 <= start_passage <= len(chunks):
+            return {"error": "Choose an existing passage number.", "total_passages": len(chunks)}
+        chosen = list(range(start_passage - 1, min(start_passage + 2, len(chunks))))
+    else:
+        selected, uncovered = [], set(terms)
+        for index in ranked:
+            if hits[index] & uncovered:
+                selected.append(index)
+                uncovered -= hits[index]
+                if len(selected) == 3:
+                    break
+        anchor = selected[0] if selected else 0
+        window = range(max(0, anchor - 1), min(len(chunks), max(0, anchor - 1) + 3))
+        chosen = sorted(list(dict.fromkeys([*selected, *window]))[:3])
+    next_passage = (
+        chosen[-1] + 2
+        if start_passage is not None and chosen[-1] + 1 < len(chunks)
+        else next((i + 1 for i in range(len(chunks)) if i not in chosen), None)
+        if start_passage is None
+        else None
+    )
     passages = [{"passage": i + 1, "text": chunks[i]} for i in chosen]
     return {
         **reference,
         "checked_at": datetime.now(UTC).isoformat(),
         "passages": passages,
         "total_passages": len(chunks),
-        "query_matched": any(scores),
+        "query_matched": any(hits),
         "partial": len(chunks) > len(passages),
+        "coverage": {
+            "returned_passages": [i + 1 for i in chosen],
+            "query_matching_passages": sum(bool(match) for match in hits),
+            "total_passages": len(chunks),
+            "next_start_passage": next_passage,
+        },
         "citation": "[source:" + reference["evidence_id"] + "]",
     }
 

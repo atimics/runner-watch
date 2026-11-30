@@ -646,7 +646,16 @@ def _ratify(
 ) -> None:
     """Attach each row's ratification; a failed read leaves standards unknown."""
 
-    saved = _market_states(keys=("memecoin_ratification", "memecoin_launch_checks"))
+    saved = _market_states(
+        keys=("memecoin_ratification", "memecoin_launch_checks", "memecoin_raydium_locks")
+    )
+    with connection() as database:
+        queue = _search_queue(database)
+    requested = {
+        mint
+        for mint, stamp in queue.items()
+        if (moment := _time(stamp)) and at - timedelta(days=SEARCHED_DAYS) <= moment <= at
+    }
     # A bundled launch stays on the record for as long as the check is remembered.
     bundled = {
         mint
@@ -676,6 +685,7 @@ def _ratify(
             rpc=rpc,
             at=at,
             facts=inputs,
+            requested=requested,
         )
         _save_state("memecoin_ratification", state, at)
         safely_record(
@@ -695,6 +705,57 @@ def _ratify(
                 "ratification",
                 ratify_standards(row, None, None, row.get("token_address") in bundled, at),
             )
+    _attach_raydium_locks(rows, requested, saved.get("memecoin_raydium_locks") or {}, at)
+
+
+def _attach_raydium_locks(
+    rows: list[dict[str, Any]],
+    requested: set[str],
+    saved: dict[str, Any],
+    at: datetime,
+) -> None:
+    """Read Raydium's reported permanent-lock share for the exact searched pool."""
+    from urllib.parse import urlencode
+
+    url = "https://api-v3.raydium.io/pools/info/ids"
+    selected = {
+        row["pool_address"]
+        for row in rows
+        if row.get("token_address") in requested
+        and row.get("venue") == "pool"
+        and SOLANA_ADDRESS.fullmatch(str(row.get("pool_address") or ""))
+    }
+    recent = {
+        pool: value
+        for pool, value in saved.items()
+        if (checked := _time(value.get("checked_at"))) and at - timedelta(hours=1) <= checked <= at
+    }
+    due = sorted(selected - set(recent))[:20]
+    if due:
+        try:
+            body = json.loads(_download(f"{url}?{urlencode({'ids': ','.join(due)})}", 5))
+            if body.get("success") is True and isinstance(body.get("data"), list):
+                checked_at = at.isoformat()
+                recent.update({pool: {"checked_at": checked_at} for pool in due})
+                for item in body["data"]:
+                    if not isinstance(item, dict) or item.get("id") not in due:
+                        continue
+                    share = _number(item.get("burnPercent"), minimum=0)
+                    if share is not None and share <= 100:
+                        pool = item["id"]
+                        recent[pool].update(
+                            status="provider_reported",
+                            locked_pct=share,
+                            method="Raydium Burn & Earn",
+                            source_url=f"{url}?{urlencode({'ids': pool})}",
+                        )
+                _save_state("memecoin_raydium_locks", recent, at)
+        except Exception:
+            LOG.warning("Liquidity escrow read failed", exc_info=True)
+    for row in rows:
+        evidence = recent.get(row.get("pool_address"))
+        if evidence and evidence.get("status") == "provider_reported":
+            row["liquidity_escrow"] = evidence
 
 
 def price_source() -> str:
@@ -1345,6 +1406,30 @@ def _with_pool_change_basis(row: dict[str, Any]) -> dict[str, Any]:
 
 def _quote_display(row: dict[str, Any], collected_at: Any, at: datetime) -> dict[str, Any]:
     row = _with_pool_change_basis(row)
+    buys, sells = row.get("buys_24h"), row.get("sells_24h")
+    swaps = buys + sells if isinstance(buys, int) and isinstance(sells, int) else None
+    volume = _number(row.get("volume_24h"), minimum=0)
+    at_least_two_swaps = swaps is not None and swaps >= 2
+    changes = [row.get(key) for key in ("change_24h", "change_h6", "change_h1", "change_m5")]
+    flat = any(value is not None for value in changes) and all(
+        value in (None, 0) for value in changes
+    )
+    too_thin_to_infer_flat = flat and (volume is None or volume < 10)
+    if swaps is not None and swaps < 2 or too_thin_to_infer_flat:
+        row["trade_sampling_status"] = "insufficient_trades"
+        for key in ("change_24h", "change_h6", "change_h1", "change_m5"):
+            row[key] = None
+    elif flat and at_least_two_swaps:
+        row["trade_sampling_status"] = "flat"
+    elif flat:
+        row["trade_sampling_status"] = "unverified_flat"
+        for key in ("change_24h", "change_h6", "change_h1", "change_m5"):
+            row[key] = None
+    else:
+        row["trade_sampling_status"] = (
+            "price_changed" if any(value not in (None, 0) for value in changes) else "unavailable"
+        )
+    row["swaps_24h"] = swaps
     observed = _time(row.get("observed_at"))
     collected = _time(collected_at)
     row["stale"] = (

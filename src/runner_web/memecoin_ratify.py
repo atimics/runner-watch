@@ -5,8 +5,8 @@ version in force); this module reads the facts they need, cheaply:
 
 The mint account (one credit per 100) answers the three control standards;
 a revoked authority cannot come back and Token-2022 extensions are fixed at
-creation, so a clean answer is kept. Top holders cost a credit a coin and are
-read only for coins that pass the free standards, every six hours; the holder
+creation, so a clean answer is kept. Top holders are read for requested coins
+and coins that pass the free standards, every six hours; the holder
 count (10 credits) only for coins passing everything else.
 """
 
@@ -260,8 +260,9 @@ def ratify_rows(
     rpc: Rpc,
     at: datetime,
     facts: dict[str, dict[str, Any]] | None = None,
+    requested: set[str] = frozenset(),  # type: ignore[assignment]
 ) -> dict[str, Any]:
-    """Attach `ratification` to every row; read the chain only for close candidates.
+    """Attach `ratification` to every row; prioritize requested coins for chain reads.
 
     `vaults` maps a pool address to its own token account; `bundled` holds the
     mints a launch-bundle check flagged. Returns the saved state for next cycle.
@@ -282,7 +283,12 @@ def ratify_rows(
         if row.get("token_address")
         and passes_free_standards(row, row["token_address"] in bundled, at)
     ]
-    controls = mint_controls([row["token_address"] for row in candidates], known_controls, rpc=rpc)
+    priority = [row for row in rows if row.get("token_address") in requested]
+    by_mint = {row["token_address"]: row for row in [*priority, *candidates]}
+    controls = mint_controls(list(by_mint), known_controls, rpc=rpc)
+    for mint, control in controls.items():
+        if control is not known_controls.get(mint):
+            control["checked_at"] = at.isoformat()
     known_controls.update(controls)
     kept_locks = {
         pool: entry
@@ -312,10 +318,15 @@ def ratify_rows(
         for pool, entry in kept_locks.items()
     }
     reads = 0
-    for row in candidates:
-        mint = row["token_address"]
+    for mint, row in by_mint.items():
         control = controls.get(mint)
-        if not control or not control["clean"] or mint in holders or reads >= MAX_HOLDER_READS:
+        if (
+            not control
+            or control["supply"] <= 0
+            or (not control["clean"] and mint not in requested)
+            or mint in holders
+            or reads >= MAX_HOLDER_READS
+        ):
             continue
         reads += 1
         try:
@@ -341,8 +352,16 @@ def ratify_rows(
     counts = holder_counts(finalists, saved.get("counts") or {}, rpc=rpc, at=at)
     for row in rows:
         mint = row.get("token_address")
+        control = known_controls.get(mint)
+        checked = (control or {}).get("checked_at")
+        if (
+            control
+            and not control["clean"]
+            and (not checked or at - datetime.fromisoformat(checked) > HOLDERS_TTL)
+        ):
+            control = None
         inputs = {
-            "controls": known_controls.get(mint),
+            "controls": control,
             "top10_pct": (holders.get(mint) or {}).get("top10_pct"),
             "bundled": mint in bundled,
             "holder_count": (counts.get(mint) or {}).get("count"),
@@ -357,6 +376,10 @@ def ratify_rows(
                 "checked_at"
             ),
             "controls_clean": bool((inputs["controls"] or {}).get("clean")),
+            "mint_authority_active": bool(control["mint_authority"]) if control else None,
+            "freeze_authority_active": bool(control["freeze_authority"]) if control else None,
+            "controls_checked_at": (control or {}).get("checked_at"),
+            "top10_holder_pct": inputs["top10_pct"],
         }
         row["ratification"] = standards(
             row,

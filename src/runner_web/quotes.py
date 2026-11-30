@@ -7,6 +7,7 @@ import re
 import threading
 from collections import deque
 from datetime import UTC, date, datetime, timedelta
+from functools import lru_cache
 from typing import Any
 
 from runner_watch.market_data import (
@@ -69,6 +70,14 @@ def dash_quote_fields(quote: dict[str, Any], *, at: datetime, lane: str) -> dict
     else:
         freshness = "stale" if age > DASH_QUOTE_MAX_AGE_SECONDS else "fresh"
     source = quote.get("price_source") or ("yahoo" if lane == "scan" else None)
+    base = _positive_price(quote.get("previous_close"))
+    basis_at = _stamp(quote.get("previous_close_as_of"))
+    basis_status = quote.get("previous_close_status") or "unavailable"
+    change = (
+        _change_pct(price, base)
+        if basis_status == "settled" and observed and basis_at and basis_at < observed
+        else None
+    )
     return {
         "price": price,
         "quote_as_of": observed.isoformat() if observed else None,
@@ -77,8 +86,67 @@ def dash_quote_fields(quote: dict[str, Any], *, at: datetime, lane: str) -> dict
         "price_lane": lane if price is not None else None,
         "quote_freshness": freshness,
         "quote_confidence": ("uncorroborated" if source else "source_unknown") if price else None,
-        "change_pct": quote.get("change_pct") if freshness == "fresh" else None,
-        "historical_change_pct": quote.get("change_pct") if freshness == "stale" else None,
+        "previous_close": base,
+        "change_basis": (
+            "previous regular-session close"
+            if quote.get("previous_close_basis") == "regular_session"
+            else quote.get("previous_close_basis")
+        ),
+        "change_basis_as_of": basis_at.isoformat() if basis_at else None,
+        "change_basis_status": basis_status,
+        "change_pct": change if freshness == "fresh" else None,
+        "historical_change_pct": change if freshness == "stale" else None,
+    }
+
+
+def node_freshness(value: Any, at: datetime) -> dict[str, Any]:
+    observed = _stamp(value)
+    age = int((at - observed).total_seconds()) if observed and observed <= at else None
+    return {
+        "as_of": observed.isoformat() if observed else None,
+        "age_seconds": age,
+        "status": (
+            "unavailable"
+            if age is None
+            else "fresh"
+            if age <= DASH_QUOTE_MAX_AGE_SECONDS
+            else "stale"
+        ),
+    }
+
+
+@lru_cache(maxsize=32)
+def _previous_session_close(session_day: date) -> tuple[date, datetime] | None:
+    from runner_web.data_health import recent_stock_closes, stock_session_open_for_day
+
+    opened = stock_session_open_for_day(session_day.isoformat())
+    return recent_stock_closes(opened - timedelta(seconds=1), count=1)[0] if opened else None
+
+
+def _daily_close(database: Any, ticker: str, session_day: date) -> float | None:
+    row = database.execute(
+        "SELECT close FROM market_bars WHERE ticker=? AND source='yahoo' AND interval='1d' "
+        "AND bar_time>=? AND bar_time<? ORDER BY bar_time DESC LIMIT 1",
+        (ticker, session_day.isoformat(), (session_day + timedelta(days=1)).isoformat()),
+    ).fetchone()
+    return _positive_price(row["close"]) if row else None
+
+
+def scanner_change_basis(database: Any, ticker: str, quote: dict[str, Any]) -> dict[str, Any]:
+    observed = _stamp(quote.get("quote_time") or quote.get("observed_at"))
+    reference = _previous_session_close(observed.astimezone(EASTERN).date()) if observed else None
+    if reference is None:
+        return {}
+    base = _daily_close(database, ticker, reference[0])
+    inferred = _change_pct(quote.get("price"), base)
+    raw_change = quote.get("change_pct")
+    if base is None or inferred is None or not isinstance(raw_change, (float, int)):
+        return {}
+    return {
+        "previous_close": base,
+        "previous_close_basis": "regular_session",
+        "previous_close_as_of": reference[1].isoformat(),
+        "previous_close_status": "settled" if abs(inferred - raw_change) <= 0.03 else "unsettled",
     }
 
 
@@ -140,12 +208,57 @@ def _stored_quote(database: Any, ticker: str) -> dict[str, Any] | None:
 
 
 def _save_quote(database: Any, ticker: str, values: dict[str, Any]) -> None:
+    values = dict(values)
+    observed = _stamp(values.get("observed_at"))
+    base = _positive_price(values.get("previous_close"))
+    reference = _previous_session_close(observed.astimezone(EASTERN).date()) if observed else None
+    prior = _stored_quote(database, ticker) if reference else None
+    prior = prior or {}
+    prior_at = _stamp(prior.get("observed_at"))
+    same_session = bool(
+        observed
+        and prior_at
+        and observed.astimezone(EASTERN).date() == prior_at.astimezone(EASTERN).date()
+    )
+    if base and reference and values.get("previous_close_basis") == "regular_session":
+        date_hint = values.get("previous_close_date")
+        stamp = reference[1].isoformat()
+        prior_base = _positive_price(prior.get("previous_close"))
+        drift = prior_base is not None and not math.isclose(prior_base, base, rel_tol=0.005)
+        pending = same_session and (drift or prior.get("previous_close_status") == "unsettled")
+        daily = _daily_close(database, ticker, reference[0])
+        settled = (not date_hint or date_hint == reference[0]) and (
+            math.isclose(daily, base, rel_tol=0.005) if daily is not None else not pending
+        )
+        values.update(
+            previous_close_as_of=stamp if not date_hint or date_hint == reference[0] else None,
+            previous_close_status="settled" if settled else "unsettled",
+            change_pct=_change_pct(values.get("price"), base) if settled else None,
+        )
+    elif values.get("status") == "ok":
+        if same_session and prior.get("previous_close_status") in {"settled", "unsettled"}:
+            for field in (
+                "previous_close",
+                "previous_close_basis",
+                "previous_close_as_of",
+                "previous_close_status",
+            ):
+                values[field] = prior.get(field)
+        else:
+            values["previous_close_status"] = "unavailable"
+        values["change_pct"] = (
+            _change_pct(values.get("price"), values.get("previous_close"))
+            if values["previous_close_status"] == "settled"
+            else None
+        )
     columns = (
         "price",
         "observed_at",
         "session",
         "previous_close",
         "previous_close_basis",
+        "previous_close_as_of",
+        "previous_close_status",
         "change_pct",
         "day_high",
         "day_low",
@@ -200,7 +313,11 @@ def _public_quote(row: dict[str, Any] | None, now: datetime) -> dict[str, Any] |
         "session": row.get("session"),
         "previous_close": row.get("previous_close"),
         "previous_close_basis": row.get("previous_close_basis"),
-        "change_pct": row.get("change_pct"),
+        "previous_close_as_of": row.get("previous_close_as_of"),
+        "previous_close_status": row.get("previous_close_status"),
+        "change_pct": row.get("change_pct")
+        if row.get("previous_close_status") == "settled"
+        else None,
         "day_high": row.get("day_high"),
         "day_low": row.get("day_low"),
         "volume": row.get("volume"),
@@ -234,6 +351,7 @@ def _fetch_quote(ticker: str, now: datetime) -> dict[str, Any]:
         observed_at=quote.observed_at.isoformat(),
         session=quote.session,
         previous_close=quote.previous_close,
+        previous_close_date=quote.previous_close_date,
         previous_close_basis="regular_session" if quote.previous_close is not None else None,
         change_pct=_change_pct(quote.last, quote.previous_close),
         day_high=quote.day_high,
@@ -373,10 +491,9 @@ def _previous_close_for(database: Any, ticker: str, session_day: date) -> float 
     use the daily bar for the immediately preceding trading session.
     """
 
-    from runner_web.data_health import stock_session_open_for_day
-
     row = database.execute(
-        "SELECT previous_close,previous_close_basis,observed_at FROM ticker_quotes "
+        "SELECT previous_close,previous_close_basis,previous_close_status,observed_at "
+        "FROM ticker_quotes "
         "WHERE ticker=? AND status='ok'",
         (ticker,),
     ).fetchone()
@@ -385,26 +502,13 @@ def _previous_close_for(database: Any, ticker: str, session_day: date) -> float 
         observed_at
         and observed_at.astimezone(EASTERN).date() == session_day
         and row["previous_close_basis"] == "regular_session"
+        and row["previous_close_status"] == "settled"
     ):
         stored = _positive_price(row["previous_close"])
         if stored is not None:
             return stored
-    previous_day = session_day - timedelta(days=1)
-    for _ in range(16):
-        if stock_session_open_for_day(previous_day.isoformat()) is not None:
-            break
-        previous_day -= timedelta(days=1)
-    bar = database.execute(
-        """
-        SELECT close FROM market_bars
-        WHERE ticker=? AND source='yahoo' AND interval='1d' AND bar_time>=? AND bar_time<?
-        ORDER BY bar_time DESC LIMIT 1
-        """,
-        (ticker, previous_day.isoformat(), (previous_day + timedelta(days=1)).isoformat()),
-    ).fetchone()
-    if bar:
-        return _positive_price(bar["close"])
-    return None
+    reference = _previous_session_close(session_day)
+    return _daily_close(database, ticker, reference[0]) if reference else None
 
 
 def _positive_price(value: Any) -> float | None:
@@ -468,12 +572,15 @@ def _price_observations(
                 "change_pct": row["change_pct"],
                 "previous_close": row["previous_close"],
                 "previous_close_basis": row["previous_close_basis"],
+                "previous_close_as_of": row["previous_close_as_of"],
+                "previous_close_status": row["previous_close_status"],
                 "volume": row["volume"],
             }
         )
 
     quote = database.execute(
         "SELECT price,observed_at,change_pct,previous_close,previous_close_basis,volume,"
+        "previous_close_as_of,previous_close_status,"
         "source AS price_source FROM ticker_quotes "
         "WHERE ticker=? AND status='ok'",
         (symbol,),
@@ -483,14 +590,17 @@ def _price_observations(
     snapshot = database.execute(
         """
         SELECT price,quote_time,change_pct,NULL AS previous_close,NULL AS volume,
-               'regular_session' AS previous_close_basis,'yahoo' AS price_source
+               'regular_session' AS previous_close_basis,'yahoo' AS price_source,
+               NULL AS previous_close_as_of,NULL AS previous_close_status
         FROM scan_snapshots
         WHERE ticker=? ORDER BY captured_at DESC LIMIT 1
         """,
         (symbol,),
     ).fetchone()
     if snapshot:
-        offer(snapshot["price"], snapshot["quote_time"], "scan", snapshot)
+        scan = dict(snapshot)
+        scan.update(scanner_change_basis(database, symbol, scan))
+        offer(scan["price"], scan["quote_time"], "scan", scan)
     return sorted(
         marks, key=lambda mark: (mark["observed_at"], mark["price"], mark["source"]), reverse=True
     )

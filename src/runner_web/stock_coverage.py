@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 
@@ -15,6 +16,8 @@ QUOTE_BATCH_SIZE = min(12, HOT_SET_LIMIT)
 VALIDATION_RETRY = timedelta(minutes=15)
 NEGATIVE_TTL = timedelta(days=1)
 QUOTE_REFRESH = timedelta(minutes=10)
+ASSESSMENT_REFRESH = timedelta(minutes=15)
+ASSESSMENT_BATCH_SIZE = 8
 SEC_MAP_MAX_AGE = timedelta(days=7)
 SEC_DIRECTORY = "https://www.sec.gov/files/company_tickers_exchange.json"
 NASDAQ_DIRECTORY = "https://www.nasdaqtrader.com/Trader.aspx?id=symboldirdefs"
@@ -127,7 +130,8 @@ def search_shared_stocks(query: str = "", *, limit: int = 20) -> list[dict]:
             """
             SELECT c.ticker,c.name,c.exchange,c.source,c.source_url,c.status,c.requested_at,
                    c.updated_at,q.price,q.observed_at AS quote_time,q.source AS price_source,
-                   q.previous_close,q.previous_close_basis,q.change_pct,q.session
+                   q.previous_close,q.previous_close_basis,q.previous_close_as_of,
+                   q.previous_close_status,q.change_pct,q.session
             FROM stock_coverage c
             LEFT JOIN ticker_quotes q ON q.ticker=c.ticker AND q.status='ok'
             WHERE c.status='covered' AND (
@@ -277,3 +281,71 @@ def refresh_shared_stock_quotes(
     if not claimed:
         return {"requested": 0, "stored": 0, "missing": 0}
     return (refresh or refresh_hot_quotes)(claimed, at=current)
+
+
+def shared_assessment(coverage: dict) -> dict:
+    raw = coverage.get("assessment_json")
+    if raw:
+        return json.loads(raw)
+    return {"status": "pending"}
+
+
+def refresh_shared_stock_assessments(
+    *, at: datetime, market_active: bool, collect=None
+) -> dict[str, int]:
+    """Give listed lookups the scanner's assessment without adding board candidates."""
+    from runner_web.main import collect_shared_stock_assessments
+
+    stamp = at.isoformat()
+    due = (at + ASSESSMENT_REFRESH).isoformat()
+    claimed = []
+    with connection() as database:
+        for row in database.execute(
+            """
+            SELECT ticker, next_assessment_at FROM stock_coverage AS coverage
+            WHERE status='covered' AND (next_assessment_at IS NULL OR next_assessment_at<=?)
+              AND (?=1 OR next_assessment_at IS NULL)
+              AND NOT EXISTS (
+                  SELECT 1 FROM scan_snapshots AS scan WHERE scan.ticker=coverage.ticker
+                  AND scan.captured_at>=?
+              )
+            ORDER BY CASE WHEN next_assessment_at IS NULL THEN 0 ELSE 1 END,
+                     next_assessment_at,ticker LIMIT ?
+            """,
+            (
+                stamp,
+                int(market_active),
+                (at - ASSESSMENT_REFRESH).isoformat(),
+                ASSESSMENT_BATCH_SIZE,
+            ),
+        ).fetchall():
+            claim = database.execute(
+                "UPDATE stock_coverage SET next_assessment_at=? WHERE ticker=? "
+                "AND (next_assessment_at IS NULL OR next_assessment_at<=?) RETURNING ticker",
+                (due, row["ticker"], stamp),
+            ).fetchone()
+            if claim:
+                claimed.append(claim["ticker"])
+    if not claimed:
+        return {"requested": 0, "assessed": 0}
+    assessments = (collect or collect_shared_stock_assessments)(claimed, at)
+    with connection() as database:
+        for ticker in claimed:
+            item = assessments.get(ticker)
+            if item is None:
+                database.execute(
+                    "UPDATE stock_coverage SET assessment_json=? "
+                    "WHERE ticker=? AND next_assessment_at=? AND assessment_json IS NULL",
+                    (json.dumps({"status": "insufficient_data", "checked_at": stamp}), ticker, due),
+                )
+                continue
+            database.execute(
+                "UPDATE stock_coverage SET assessment_json=? "
+                "WHERE ticker=? AND next_assessment_at=?",
+                (
+                    json.dumps(item),
+                    ticker,
+                    due,
+                ),
+            )
+    return {"requested": len(claimed), "assessed": len(assessments)}

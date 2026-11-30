@@ -1000,7 +1000,8 @@ def test_odds_and_predictions_preserve_a_b_a_market_reversals(sports_db) -> None
     assert predictions[0]["input_hash"] != predictions[2]["input_hash"]
 
 
-def test_dash_seals_the_decision_line_and_prices_the_same_lean(sports_db):
+@pytest.mark.parametrize("line_age_minutes", [0, 75])
+def test_dash_seals_the_decision_line_and_prices_the_same_lean(sports_db, line_age_minutes):
     from runner_web import dash
     from runner_web.odds_api import CONSENSUS_SPORTSBOOK, PROVIDER
 
@@ -1008,6 +1009,7 @@ def test_dash_seals_the_decision_line_and_prices_the_same_lean(sports_db):
     event = normalize_event("mlb", sample_event())
     assert event is not None
     starts = event["start_time"]
+    line_at = (observed - timedelta(minutes=line_age_minutes)).isoformat()
     event.update(
         odds_provider=PROVIDER,
         sportsbook=CONSENSUS_SPORTSBOOK,
@@ -1015,7 +1017,7 @@ def test_dash_seals_the_decision_line_and_prices_the_same_lean(sports_db):
         away_odds=100,
         market_is_consensus=True,
         market_book_count=3,
-        odds_source_updated_at=observed.isoformat(),
+        odds_source_updated_at=line_at,
         bookmaker_moneylines=[
             {
                 "sportsbook_key": "a",
@@ -1024,7 +1026,7 @@ def test_dash_seals_the_decision_line_and_prices_the_same_lean(sports_db):
                 "away_odds": 110,
                 "home_probability": 0.53,
                 "away_probability": 0.47,
-                "last_update": observed.isoformat(),
+                "last_update": line_at,
             }
         ],
     )
@@ -1043,6 +1045,12 @@ def test_dash_seals_the_decision_line_and_prices_the_same_lean(sports_db):
         )
     card = dash.sports_now(at=starts + timedelta(hours=2))
     (final,) = card["finals"]
+    if line_age_minutes:
+        assert final["market_line"]["status"] == "unavailable"
+        assert final["decision"]["bookmaker_offer"] is None
+        assert "market_disagreement_home_pp" not in final["model"]
+        assert card["model_record"]["forecast_quality"]["paired_games"] == 0
+        return
     assert final["market_line"]["home_odds"] == -100
     assert final["latest_market_line"]["home_odds"] == -300
     assert final["decision"]["bookmaker_offer"]["odds"] == -115
@@ -1050,7 +1058,8 @@ def test_dash_seals_the_decision_line_and_prices_the_same_lean(sports_db):
     assert final["model"]["result"] == "win"
     ledger = card["model_record"]
     assert ledger["publication_price_record"]["priced"] == 1
-    assert ledger["publication_price_record"]["roi_pct"] == 87
+    assert ledger["publication_price_record"]["roi_pct"] is None
+    assert ledger["publication_price_record"]["minimum_priced_for_roi"] == 30
     assert ledger["forecast_quality"]["paired_games"] == 1
     assert ledger["forecast_quality"]["paired_market_brier"] == 0.25
 

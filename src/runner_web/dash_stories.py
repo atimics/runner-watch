@@ -409,7 +409,7 @@ def _pilot_review(row, now):
         return {"status": "unresolved", "reason": item.get("reason", "matched prices unavailable")}
     if row["story_kind"] == "sports":
         from runner_web.dash import _forecast_scores, _game_outcome
-        from runner_web.sports import _american_profit
+        from runner_web.sports import MINIMUM_MODEL_ROI_GAMES, _american_profit, model_roi
 
         games = draft["games"]
         with connection() as database:
@@ -451,7 +451,8 @@ def _pilot_review(row, now):
             "forecast_quality": _forecast_scores(forecasts),
             "passed": sum(game["selection"] == "pass" for game in games),
             "priced": priced,
-            "flat_stake_roi_pct": round(100 * units / priced, 1) if priced else None,
+            "minimum_priced_for_roi": MINIMUM_MODEL_ROI_GAMES,
+            "flat_stake_roi_pct": model_roi(units, priced),
         }
     if row["story_kind"] == "macro":
         section = draft["section"]

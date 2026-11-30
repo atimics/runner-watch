@@ -111,23 +111,24 @@ def market_now(at: datetime | None = None, *, page: int | None = None) -> dict[s
     from runner_web.main import _public_pulse_data
     from runner_web.market_clock import market_clock
     from runner_web.market_reports import market_reports_overview
-    from runner_web.quotes import DASH_QUOTE_MAX_AGE_SECONDS, dash_quote_fields
+    from runner_web.quotes import DASH_QUOTE_MAX_AGE_SECONDS, node_freshness
 
     current = at or datetime.now(UTC)
     clock = market_clock(current)
     page_size = 50
     board = _public_pulse_data(limit=page_size, offset=((page or 1) - 1) * page_size)
+    priced = _stock_board_marks(board.get("rows") or [], current)
     rows = [
         {
             "ticker": row.get("ticker"),
             "company": row.get("company"),
-            **dash_quote_fields(row, at=current, lane=row.get("mark_source") or "scan"),
+            **row["dash_quote"],
             "relative_volume": row.get("relative_volume"),
             "session_dollar_volume_estimate_usd": row.get("dollar_volume"),
             "liquidity_as_of": row.get("feature_as_of") or row.get("captured_at"),
             "pulse_label": row.get("pulse_label"),
         }
-        for row in board.get("rows") or []
+        for row in priced
     ]
     changes = [
         float(row["change_pct"]) for row in rows if isinstance(row.get("change_pct"), (int, float))
@@ -138,6 +139,11 @@ def market_now(at: datetime | None = None, *, page: int | None = None) -> dict[s
         reverse=True,
     )
     featured = market_reports_overview(current, history_limit=0).get("featured")
+    board_freshness = node_freshness(
+        board.get("scanner_captured_at", board.get("updated_at")), current
+    )
+    board_quote_freshness = node_freshness(board.get("updated_at"), current)
+    fresh_names = sum(row["quote_freshness"] == "fresh" for row in rows)
     return {
         "session": clock["label"],
         "session_note": clock["data_note"],
@@ -147,14 +153,19 @@ def market_now(at: datetime | None = None, *, page: int | None = None) -> dict[s
         "generated_at": current.isoformat(),
         "data_state": "stored_session" if not clock["scanner_active"] else "delayed",
         "data_note": (
-            "Saved session board; each row carries its quote time."
+            "Scanner board is stale. Ticker lookups use a separate quote lane that can be fresh."
+            if board_freshness["status"] == "stale"
+            else "Saved session board; each row carries its quote time."
             if not clock["scanner_active"]
             else clock["data_note"]
         ),
+        "board_freshness": board_freshness,
+        "board_quote_freshness": board_quote_freshness,
         "board_size": len(rows),
         "scanner_names": (board.get("stats") or {}).get("runners", len(rows)),
         "priced_names": sum(row["price"] is not None for row in rows),
-        "fresh_names": sum(row["quote_freshness"] == "fresh" for row in rows),
+        "fresh_names": fresh_names,
+        "fresh_names_with_settled_change": len(changes),
         "quote_max_age_minutes": DASH_QUOTE_MAX_AGE_SECONDS // 60,
         "next_node": f"board:{(page or 1) + 1}" if board.get("has_more") else None,
         **({"page": page, "rows": rows} if page is not None else {}),
@@ -178,6 +189,19 @@ def market_now(at: datetime | None = None, *, page: int | None = None) -> dict[s
     }
 
 
+def _stock_board_marks(rows: list[dict[str, Any]], at: datetime) -> list[dict[str, Any]]:
+    from runner_web.quotes import dash_quote_fields, scanner_change_basis
+
+    result = []
+    with connection() as database:
+        for row in rows:
+            lane = row.get("mark_source") or "scan"
+            basis = scanner_change_basis(database, row["ticker"], row) if lane == "scan" else {}
+            quote = dash_quote_fields({**row, **basis}, at=at, lane=lane)
+            result.append({**row, "dash_quote": quote})
+    return result
+
+
 def sector_now(sector: str | None = None, at: datetime | None = None) -> dict[str, Any]:
     """The board grouped by sector, or one sector on its own.
 
@@ -187,16 +211,15 @@ def sector_now(sector: str | None = None, at: datetime | None = None) -> dict[st
     """
 
     from runner_web.main import _public_pulse_data
-    from runner_web.quotes import dash_quote_fields
     from runner_web.sectors import sector_board
 
     current = at or datetime.now(UTC)
     rows = [
         {
             **row,
-            **dash_quote_fields(row, at=current, lane=row.get("mark_source") or "scan"),
+            **row["dash_quote"],
         }
-        for row in _public_pulse_data(limit=50).get("rows") or []
+        for row in _stock_board_marks(_public_pulse_data(limit=50).get("rows") or [], current)
     ]
     with connection() as database:
         board = sector_board(database, rows)
@@ -853,6 +876,21 @@ def recent_halts(limit: int = 8, at: datetime | None = None) -> list[dict[str, A
                 reverse=True,
             )[: max(1, min(int(limit), 20))]
         )
+        symbols = tuple(by_ticker)
+        placeholders = ",".join("?" for _ in symbols)
+        earliest = min(halt["halted_at"] for halts in by_ticker.values() for halt in halts)
+        actions = database.execute(
+            f"""
+            SELECT ticker,event_type,event_at,source,source_url,payload_json
+            FROM public_market_events
+            WHERE ticker IN ({placeholders})
+              AND event_type IN ('reverse_split','reverse_split_disclosure',
+                                 'corporate_action','security_action')
+              AND event_at BETWEEN ? AND ?
+            ORDER BY event_at DESC,last_collected_at DESC LIMIT 200
+            """,
+            (*symbols, (earliest - timedelta(days=3)).isoformat(), current.isoformat()),
+        ).fetchall()
         # An unresolved halt can be months old. Price history stays within the
         # seven-day display window, with at most 20 tickers and 42,000 bars.
         tickers = [
@@ -896,6 +934,34 @@ def recent_halts(limit: int = 8, at: datetime | None = None) -> list[dict[str, A
         described = []
         for halt in halts:
             resumed_at = halt["resumed_at"]
+            linked_actions = {}
+            for action in actions:
+                action_at = _when(action["event_at"])
+                if (
+                    action["ticker"] != ticker
+                    or action_at is None
+                    or not (
+                        halt["halted_at"] - timedelta(days=3)
+                        <= action_at
+                        <= min(
+                            halt["halted_at"] + timedelta(days=7),
+                            resumed_at + timedelta(days=1) if resumed_at else current,
+                        )
+                    )
+                ):
+                    continue
+                payload = _payload(action["payload_json"])
+                linked_actions.setdefault(
+                    (action["event_type"], action["event_at"]),
+                    {
+                        "kind": payload.get("action_type") or action["event_type"],
+                        "effective_date": payload.get("effective_date"),
+                        "event_at": action["event_at"],
+                        "split_ratio": payload.get("split_ratio"),
+                        "source": action["source"],
+                        "source_url": action["source_url"],
+                    },
+                )
             carried_over = halt["halted_at"] < day_start
             if resumed_at is None:
                 resolution = "unresolved"
@@ -928,6 +994,7 @@ def recent_halts(limit: int = 8, at: datetime | None = None) -> list[dict[str, A
                             "source_trade_resume_time" if resumed_at else "no_source_resume"
                         ),
                     },
+                    "corporate_actions": list(linked_actions.values())[:3],
                     "minutes_halted": (
                         None
                         if resumed_at is None
@@ -1042,7 +1109,7 @@ ORDER BY o.observed_at DESC,o.id DESC LIMIT 1
 
 
 def _game(row: dict[str, Any]) -> dict[str, Any]:
-    from runner_web.sports import no_vig_probabilities
+    from runner_web.sports import decision_quote_current, no_vig_probabilities
 
     away = str(row["away_abbreviation"] or row["away_team_name"])
     home = str(row["home_abbreviation"] or row["home_team_name"])
@@ -1065,21 +1132,34 @@ def _game(row: dict[str, Any]) -> dict[str, Any]:
             "provider": row["line_provider"],
             "sportsbook": row["sportsbook"],
             "observed_at": row["line_as_of"],
+            "source_as_of": row.get("line_source_as_of") or row["line_as_of"],
             "home_odds": row["home_odds"],
             "away_odds": row["away_odds"],
             "home_win_pct_no_vig": round(market_home * 100, 1),
             "away_win_pct_no_vig": round(market_away * 100, 1),
         }
         game["market_line"] = latest_line
+    reference = None
     if receipt := _payload(row.get("decision_receipt_json")):
         reference = receipt.get("reference")
+        if reference and not decision_quote_current(
+            row["prediction_as_of"], reference["source_as_of"]
+        ):
+            reference = None
+        offer = receipt.get("offer")
+        if not reference or (
+            offer and not decision_quote_current(row["prediction_as_of"], offer["source_as_of"])
+        ):
+            offer = None
         game["decision"] = {
             "id": row["prediction_id"],
             "model_version": row["model_version"],
             "published_at": row["prediction_as_of"],
             "rule_version": receipt["rule_version"],
-            "price_status": receipt["price_status"],
-            "bookmaker_offer": receipt.get("offer"),
+            "price_status": receipt["price_status"]
+            if offer or receipt["price_status"] != "priced"
+            else "stale_reference_or_offer",
+            "bookmaker_offer": offer,
         }
         game["market_line"] = {"status": "unavailable", "basis": "at model publication"}
         if reference:
@@ -1105,9 +1185,11 @@ def _game(row: dict[str, Any]) -> dict[str, Any]:
             "lean": row[f"{side}_team_name"] if side in {"home", "away"} else "pass",
             "observed_at": row["prediction_as_of"],
         }
-        if receipt and not receipt.get("reference") and row["home_market_probability"] is not None:
+        if not reference and row["home_market_probability"] is not None:
             model["market_basis_status"] = "comparison as of publication unavailable"
-        elif (probability := row["home_market_probability"]) is not None:
+            model.update(signal="pass", lean="pass")
+            side = "pass"
+        elif reference and (probability := reference.get("home_probability")) is not None:
             model["market_home_win_pct"] = round(float(probability) * 100, 1)
             model["market_disagreement_home_pp"] = round(
                 (float(row["home_probability"]) - float(probability)) * 100, 1
@@ -1158,13 +1240,20 @@ def _forecast_scores(rows: list[tuple[float, float | None, int]]) -> dict[str, A
 
 def _sports_lean_record(database: Any, current: datetime, league: str | None) -> dict[str, Any]:
     from runner_web.odds_api import CONSENSUS_SPORTSBOOK
-    from runner_web.sports import HISTORY_TARGET_DAYS, _american_profit, no_vig_probabilities
+    from runner_web.sports import (
+        HISTORY_TARGET_DAYS,
+        MINIMUM_MODEL_ROI_GAMES,
+        _american_profit,
+        decision_quote_current,
+        model_roi,
+        no_vig_probabilities,
+    )
 
     cutoff = (current - timedelta(days=HISTORY_TARGET_DAYS)).isoformat()
     rows = database.execute(
         f"""
         SELECT e.completed,e.home_score,e.away_score,e.league,p.selection,p.signal,p.model_version,
-               p.home_probability,p.home_market_probability,p.decision_receipt_json,
+               p.home_probability,p.home_market_probability,p.decision_receipt_json,p.observed_at,
                o.home_odds,o.away_odds,o.sportsbook
         FROM sports_events e
         JOIN sports_predictions p ON p.id=({DASH_SPORTS_PREDICTION})
@@ -1182,7 +1271,7 @@ def _sports_lean_record(database: Any, current: datetime, league: str | None) ->
     portfolio = Counter()
     excluded = Counter()
     legacy_priced = legacy_paired = frozen_paired_leans = 0
-    units = legacy_units = 0.0
+    units = 0.0
     forecasts: list[tuple[float, float | None, int]] = []
     cohorts = defaultdict(list)
     for row in rows:
@@ -1193,6 +1282,11 @@ def _sports_lean_record(database: Any, current: datetime, league: str | None) ->
             continue
         receipt = _payload(row["decision_receipt_json"])
         reference = receipt.get("reference") or {}
+        valid_reference = decision_quote_current(row["observed_at"], reference.get("source_as_of"))
+        if reference and not valid_reference:
+            excluded["stale_market_reference"] += 1
+            side = "pass"
+            reference = {}
         market = reference.get("home_probability")
         if outcome == "push":
             excluded["ties_from_probability_scores"] += 1
@@ -1213,7 +1307,13 @@ def _sports_lean_record(database: Any, current: datetime, league: str | None) ->
         if receipt:
             frozen_paired_leans += market is not None
             offer = receipt.get("offer")
-            profit = _american_profit(offer["odds"]) if offer else None
+            profit = (
+                _american_profit(offer["odds"])
+                if offer
+                and valid_reference
+                and decision_quote_current(row["observed_at"], offer.get("source_as_of"))
+                else None
+            )
             if profit is None:
                 excluded[receipt["price_status"]] += 1
             else:
@@ -1231,13 +1331,12 @@ def _sports_lean_record(database: Any, current: datetime, league: str | None) ->
             line_market is not None
             and abs(line_market - prediction_market) <= 0.001
             and row["sportsbook"] != CONSENSUS_SPORTSBOOK
-            and (profit := _american_profit(row[f"{side}_odds"])) is not None
+            and _american_profit(row[f"{side}_odds"]) is not None
         ):
             legacy_priced += 1
-            legacy_units += profit if result == "win" else -1.0 if result == "loss" else 0.0
 
     priced = sum(portfolio.values())
-    portfolio_roi = round(100 * units / priced, 1) if priced else None
+    portfolio_roi = model_roi(units, priced)
     return {
         "basis": "Last saved pregame prediction per completed regular-season or playoff game",
         "window_start": cutoff,
@@ -1245,10 +1344,11 @@ def _sports_lean_record(database: Any, current: datetime, league: str | None) ->
         "wins": directional["win"],
         "losses": directional["loss"],
         "pushes": directional["push"],
-        "paired_model_and_market": frozen_paired_leans + legacy_paired,
-        "paired_basis": "Leans with a publication reference or saved historical comparator",
+        "paired_model_and_market": frozen_paired_leans,
+        "paired_basis": "Leans with a reference frozen at publication",
         "priced": priced,
         "roi_pct": portfolio_roi,
+        "minimum_priced_for_roi": MINIMUM_MODEL_ROI_GAMES,
         "forecast_quality": {
             **_forecast_scores(forecasts),
             "paired_basis": "Same eligible games and reference available at publication",
@@ -1266,7 +1366,8 @@ def _sports_lean_record(database: Any, current: datetime, league: str | None) ->
             "evaluation": "descriptive results; predictive edge unvalidated",
             "priced": priced,
             "roi_pct": portfolio_roi,
-            "net_units": round(units, 4) if priced else None,
+            "minimum_priced_for_roi": MINIMUM_MODEL_ROI_GAMES,
+            "net_units": round(units, 4) if portfolio_roi is not None else None,
             "wins": portfolio["win"],
             "losses": portfolio["loss"],
             "pushes": portfolio["push"],
@@ -1276,7 +1377,7 @@ def _sports_lean_record(database: Any, current: datetime, league: str | None) ->
             "basis": "Historical reconstruction from matching bookmaker prices",
             "paired": legacy_paired,
             "priced": legacy_priced,
-            "roi_pct": round(100 * legacy_units / legacy_priced, 1) if legacy_priced else None,
+            "roi_pct": None,
         },
     }
 
@@ -1346,22 +1447,28 @@ def _coin(row: dict[str, Any]) -> dict[str, Any]:
     from runner_web.memecoin_chain_parser import display_claim
 
     claimed = display_claim(row)
-    window, change = next(
+    window, change, change_key, minutes = next(
         (
-            (label, row[key])
-            for label, key in (
-                ("24h", "change_24h"),
-                ("6h", "change_h6"),
-                ("1h", "change_h1"),
-                ("5m", "change_m5"),
+            (label, row[key], key, minutes)
+            for label, key, minutes in (
+                ("24h", "change_24h", 1440),
+                ("6h", "change_h6", 360),
+                ("1h", "change_h1", 60),
+                ("5m", "change_m5", 5),
             )
             if row.get(key) is not None
         ),
-        (None, None),
+        (None, None, None, 0),
     )
+    observed = _when(row.get("observed_at"))
+    change_at = _when(row.get("change_observed_at")) or observed
+    basis_at = row.get(f"{change_key}_basis_at") if change_key else None
+    change_is_current = not row.get("stale") and observed == change_at
+    move = round(float(change), 2) if change is not None else None
     return {
         "id": row["id"],
         "contract_address": row.get("token_address"),
+        "pool_address": row.get("pool_address"),
         "symbol": row["symbol"],
         # Launch text is the creator's own claim and can copy a famous coin.
         "creator_set_name_unverified": claimed,
@@ -1369,20 +1476,37 @@ def _coin(row: dict[str, Any]) -> dict[str, Any]:
         "quote_as_of": row.get("observed_at"),
         "price_source": row.get("source"),
         "quote_confidence": "uncorroborated" if row.get("source") else "source_unknown",
-        "quote_freshness": "stale" if row.get("stale") else "fresh",
+        "quote_freshness": "timestamp_unknown"
+        if observed is None
+        else "stale"
+        if row.get("stale")
+        else "fresh",
         "pool_created_at": row.get("pool_created_at"),
         "pool_age_seconds": row.get("pool_age_seconds"),
         "change_window": window,
-        "change_window_pct": round(float(change), 2) if change is not None else None,
-        "change_as_of": row.get("change_observed_at") or row.get("observed_at"),
+        "change_window_pct": move if change_is_current else None,
+        "historical_change_window_pct": move if not change_is_current else None,
+        "change_as_of": change_at.isoformat() if change_at else None,
+        "change_basis": ("same_pool_saved_price" if basis_at else "provider_reported_window")
+        if change_key
+        else None,
+        "change_basis_as_of": basis_at,
+        "change_expected_window_start": (change_at - timedelta(minutes=minutes)).isoformat()
+        if change_key and change_at
+        else None,
         "change_24h_basis": row.get("change_24h_basis"),
         "change_24h_basis_at": row.get("change_24h_basis_at"),
         "liquidity_usd": row.get("liquidity_usd"),
         "liquidity": row.get("liquidity_label"),
         "change_24h_pct": (
-            round(float(row["change_24h"]), 2) if row.get("change_24h") is not None else None
+            round(float(row["change_24h"]), 2)
+            if change_is_current and row.get("change_24h") is not None
+            else None
         ),
         "volume_24h": row.get("volume_label"),
+        "volume_24h_usd": row.get("volume_24h"),
+        "trade_sampling_status": row.get("trade_sampling_status"),
+        "swaps_24h": row.get("swaps_24h"),
         "market_cap": row.get("market_cap_label"),
         "flags": [finding.get("title") for finding in row.get("findings") or []][:3],
     }
@@ -1398,8 +1522,8 @@ def memecoins_now(limit: int = 6, at: datetime | None = None) -> dict[str, Any]:
     cap = max(1, min(int(limit), 20))
     market = memecoin_market(sort="volume", at=current)
     rows = [row for row in market["rows"] if not row["stale"]]
-    moving = [row for row in rows if row.get("change_24h") is not None]
-    moving.sort(key=lambda row: float(row["change_24h"]))
+    moving = [coin for row in rows if (coin := _coin(row))["change_24h_pct"] is not None]
+    moving.sort(key=lambda row: row["change_24h_pct"])
     calls = [
         {
             "symbol": call["symbol"],
@@ -1414,8 +1538,8 @@ def memecoins_now(limit: int = 6, at: datetime | None = None) -> dict[str, Any]:
         "as_of": _eastern_time(market.get("collected_at")),
         "coins_tracked": market["total"],
         "most_traded": [_coin(row) for row in rows[:cap]],
-        "top_gainers": [_coin(row) for row in reversed(moving[-3:]) if row["change_24h"] > 0],
-        "top_losers": [_coin(row) for row in moving[:3] if row["change_24h"] < 0],
+        "top_gainers": [row for row in reversed(moving[-3:]) if row["change_24h_pct"] > 0],
+        "top_losers": [row for row in moving[:3] if row["change_24h_pct"] < 0],
         "flagged": [_coin(row) for row in rows if row.get("findings")][:cap],
         "calls": calls,
     }
@@ -1438,9 +1562,7 @@ def coin_detail(query: str, *, at: datetime | None = None) -> dict[str, Any]:
     by_address = next((row for row in rows if row.get("token_address") == wanted), None)
     is_address = looks_like_address(wanted)
     # A saved coin can leave the board. Search still queues it for another quote.
-    requested = bool(
-        is_address and by_address is None and request_memecoin(wanted, source="dash", at=at)
-    )
+    requested = bool(is_address and request_memecoin(wanted, source="dash", at=at))
     coin_id = (
         by_address["id"]
         if by_address
@@ -1498,6 +1620,9 @@ def coin_detail(query: str, *, at: datetime | None = None) -> dict[str, Any]:
         "attention_score": coin.get("attention_score"),
         "assessment": coin.get("memecoin_assessment"),
         "ratification": coin.get("ratification"),
+        "safety_checks": coin.get("trading_checks"),
+        "liquidity_burn_check": coin.get("liquidity_lock"),
+        "liquidity_escrow": coin.get("liquidity_escrow") or {"status": "unchecked"},
         "risks": coin.get("risks") or [],
         "high_24h": coin.get("high_24h"),
         "low_24h": coin.get("low_24h"),

@@ -643,8 +643,15 @@ def look_up_ticker(ticker: str, *, request_coverage: bool = False) -> dict[str, 
 
     from runner_web.dash_sources import filing_previews
     from runner_web.dash_stories import filing_windows
+    from runner_web.db import connection
     from runner_web.main import _public_ticker_detail_data
-    from runner_web.quotes import corroborate_quote, dash_quote_fields, market_mark
+    from runner_web.quotes import (
+        corroborate_quote,
+        dash_quote_fields,
+        market_mark,
+        node_freshness,
+        scanner_change_basis,
+    )
     from runner_web.stock_coverage import request_stock_lookup, stock_lookup_status
 
     symbol = normalize_ticker(ticker)
@@ -674,7 +681,21 @@ def look_up_ticker(ticker: str, *, request_coverage: bool = False) -> dict[str, 
         }
     current = detail.get("current") or {}
     quote = mark if mark is not None else current
-    price_fields = dash_quote_fields(quote, at=_utc(), lane=(mark or {}).get("source", "scan"))
+    observed_now = _utc()
+    with connection() as database:
+        if not mark and current.get("quote_time") and not current.get("coverage_lookup"):
+            quote = {**quote, **scanner_change_basis(database, symbol, quote)}
+        board = database.execute(
+            "SELECT captured_at FROM scan_runs WHERE candidate_rows>0 AND captured_at<=? "
+            "ORDER BY captured_at DESC LIMIT 1",
+            (observed_now.isoformat(),),
+        ).fetchone()
+    assessment_board_freshness = node_freshness(
+        board["captured_at"] if board else None, observed_now
+    )
+    price_fields = dash_quote_fields(
+        quote, at=observed_now, lane=(mark or {}).get("source", "scan")
+    )
     price_fields.update(corroborate_quote(symbol, price_fields))
     risks = [
         str(risk)
@@ -684,9 +705,6 @@ def look_up_ticker(ticker: str, *, request_coverage: bool = False) -> dict[str, 
     if price_fields["quote_freshness"] == "stale":
         risks.insert(0, f"quote is about {price_fields['price_age_seconds'] / 60:.0f}m old")
     gate = detail.get("evidence_gate") or {}
-    basis = quote.get("previous_close_basis")
-    if not mark and current.get("quote_time"):
-        basis = "regular_session"
     halt = (detail.get("external_context") or {}).get("active_halt")
     resume_at = ((halt or {}).get("payload") or {}).get("trade_resume_at")
     halt_status = (
@@ -719,13 +737,25 @@ def look_up_ticker(ticker: str, *, request_coverage: bool = False) -> dict[str, 
         **coverage_fields,
         **price_fields,
         "price_as_of": price_fields["quote_as_of"],
-        "previous_close": quote.get("previous_close"),
-        "change_basis": "previous regular-session close" if basis == "regular_session" else basis,
+        "board_freshness": assessment_board_freshness,
+        "quote_reconciliation": (
+            "Scanner board stale; ticker quote fresh."
+            if assessment_board_freshness["status"] == "stale"
+            and price_fields["quote_freshness"] == "fresh"
+            else None
+        ),
         "assessment_as_of": current.get("captured_at"),
+        "assessment_status": current.get("assessment_status")
+        or ("assessed" if current.get("captured_at") else "unavailable"),
+        "assessment_freshness": node_freshness(
+            current.get("assessment_quote_time") or current.get("quote_time"), observed_now
+        )
+        if current.get("captured_at")
+        else node_freshness(None, observed_now),
         "session_dollar_volume_estimate_usd": current.get("dollar_volume"),
         "quote_day_dollar_volume_estimate_usd": quoted_dollar_volume,
         "average_daily_dollar_volume_estimate_usd": current.get("average_dollar_volume"),
-        "assessment_quote_as_of": current.get("quote_time"),
+        "assessment_quote_as_of": current.get("assessment_quote_time") or current.get("quote_time"),
         "relative_volume": current.get("relative_volume"),
         "momentum_15m_pct": current.get("momentum_15m_pct"),
         "session": quote.get("session"),
