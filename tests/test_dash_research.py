@@ -84,7 +84,15 @@ def run(script, *, expand=None, evidence=None, **kwargs):
     return result, requests
 
 
-@pytest.mark.parametrize("model", ["deepseek/deepseek-v4.1-flash", "another-model"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "z-ai/glm-5.3-flash",
+        "deepseek/deepseek-v4.1-flash",
+        "google/gemini-4-neon",
+        "another-model",
+    ],
+)
 def test_answer_budget_leaves_headroom_without_extending_the_turn(model):
     result, requests = run([turn(("reply", {"text": "A concise answer."}))], model=model)
     assert result["text"] == "A concise answer."
@@ -92,7 +100,7 @@ def test_answer_budget_leaves_headroom_without_extending_the_turn(model):
     assert requests[0]["provider"] == {"require_parameters": True, "zdr": True}
     assert requests[0]["tool_choice"] == "required"
     assert all(tool["type"] == "function" for tool in requests[0]["tools"])
-    if model == "deepseek/deepseek-v4.1-flash":
+    if model != "another-model":
         assert requests[0]["reasoning"] == {"effort": "low"}
     else:
         assert "reasoning" not in requests[0]
@@ -541,7 +549,7 @@ def test_brief_reply_saves_notebook_work_without_sharing_it():
         model=research.DASH_MODEL,
     )
     assert result["text"] == "The setup still needs a fresh print."
-    assert requests[0]["model"] == "google/gemini-4-neon"
+    assert requests[0]["model"] == "z-ai/glm-5.3-flash"
     assert requests[0]["max_tokens"] == 1200
     assert requests[0]["reasoning"] == {"effort": "low"}
     assert "research_notebook" not in json.loads(requests[0]["messages"][1]["content"])
