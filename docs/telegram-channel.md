@@ -310,8 +310,8 @@ Earlier replies provide conversation context; current lookups supply market fact
 Each halt uses its latest saved version, so a resumption updates the same halt.
 An empty model action gets one retry and then a short error reply.
 
-Dash uses Gemini 4 Neon for chat and desk research. `DASH_MODEL` can override the
-default `google/gemini-4-neon`. The gateway requires tool parameter support and
+Dash uses GLM 5.3 Flash for chat and desk research. `DASH_MODEL` can override the
+default `z-ai/glm-5.3-flash`. The gateway requires tool parameter support and
 zero data retention.
 
 Regular chat uses short replies and a separate private notebook. A direct message

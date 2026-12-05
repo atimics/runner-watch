@@ -21,7 +21,7 @@ MAX_TOOLS = 12
 TURN_SECONDS = 75
 NOTE_DAYS = 14
 THESIS_REVIEW_DAYS = 7
-DASH_MODEL = "google/gemini-4-neon"
+DASH_MODEL = "z-ai/glm-5.3-flash"
 CHAT_REPLY_LIMIT = 420
 
 CHAT_INSTRUCTION = (
@@ -1020,7 +1020,11 @@ def _run_research(
                     "max_tokens": 1200 if brief else 4096,
                     **(
                         {"reasoning": {"effort": "low"}}
-                        if model in (DASH_MODEL, "deepseek/deepseek-v4.1-flash")
+                        if model in (
+                            DASH_MODEL,
+                            "deepseek/deepseek-v4.1-flash",
+                            "google/gemini-4-neon",
+                        )
                         else {}
                     ),
                 },
