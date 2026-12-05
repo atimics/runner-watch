@@ -1020,7 +1020,8 @@ def _run_research(
                     "max_tokens": 1200 if brief else 4096,
                     **(
                         {"reasoning": {"effort": "low"}}
-                        if model in (
+                        if model
+                        in (
                             DASH_MODEL,
                             "deepseek/deepseek-v4.1-flash",
                             "google/gemini-4-neon",
