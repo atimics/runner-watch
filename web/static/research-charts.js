@@ -112,9 +112,13 @@
           grid(svg, w, [0, 62500, 125000, 187500, 250000], y, v => v ? v / 1000 + "k" : "0");
           const ticks = ["2025-09-19", "2026-01-01", "2026-05-01", "2026-09-01"];
           if (!memo) ticks.push("2026-12-01");
-          ticks.forEach((d, i) => draw(svg, "text", {x: x(d), y: 177,
-            "text-anchor": !i ? "start" : i === ticks.length - 1 ? "end" : "middle"},
-            ["Sep ’25", "Jan ’26", "May", "Sep", "Dec"][i]));
+          ticks.forEach((d, i) => {
+            const last = i === ticks.length - 1;
+            if (w < 360 && i && !last && i !== 2) return;
+            draw(svg, "text", {x: x(d), y: 177,
+              "text-anchor": !i ? "start" : last ? "end" : "middle"},
+              last ? (memo ? "Sep ’26" : "Dec ’26") : ["Sep ’25", "Jan ’26", "May", "Sep"][i]);
+          });
           const gradient = draw(draw(svg, "defs"), "linearGradient", {id: "rc-fill", x2: 0, y2: 1});
           draw(gradient, "stop", {offset: 0, "stop-color": ink, "stop-opacity": .32});
           draw(gradient, "stop", {offset: 1, "stop-color": ink, "stop-opacity": .02});
