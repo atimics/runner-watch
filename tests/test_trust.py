@@ -159,7 +159,7 @@ def test_research_has_a_public_index_and_the_complete_investigation(client):
     for section in record["sections"]:
         assert f'id="{section["id"]}"' in report.text
     assert record["digest"] in report.text
-    assert "What would settle the question" in report.text
+    assert "What would reconcile the $2.4 million?" in report.text
 
 
 def test_research_archive_and_individual_evidence_agree(client):

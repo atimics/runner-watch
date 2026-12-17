@@ -1,10 +1,10 @@
 {% extends "mobile_base.html" %}
-{% set headline = "Following the money behind MetaLeX’s $2.4 million revenue claim" %}
+{% set headline = "MetaLeX reports $2.4 million in deal revenue. We followed its biggest customer’s money." %}
 {% set report = "/research/metalex-revenue" %}
 {% set downloads = report ~ "/evidence/" %}
 {% set archive = downloads ~ "metalex-investigation.zip" %}
 {% set canonical = "https://trust.rati.chat" ~ (report if article else "/research") %}
-{% set description = "We traced payments from MetaDAO, checked enterprise contracts and followed the tokens to find out how much of MetaLeX’s revenue can be verified." %}
+{% set description = "One payment from MetaDAO was more than 92 times the fundraising fees we traced from outside issuers. What does that tell us about MetaLeX’s business?" %}
 {% block app_class %}research-page{% endblock %}
 {% block title %}{{ headline if article else "Research" }} | RATi Trust{% endblock %}
 {% block page_description %}
@@ -68,7 +68,7 @@
     <header class="rs-cover rs-title">
       {{ issue() }}
       <h1>{{ headline }}</h1>
-      <p>Three payment instructions name MetaLeX and account for 106,062.44 USDC. Public records leave the full $2.4 million unresolved.</p>
+      <p>Three January payments name MetaLeX and total 106,062.44 USDC. The customer’s records confirm the business and leave the full $2.4 million unresolved.</p>
       <div class="rs-actions">
         {{ evidence_link() }}
         <a class="rs-link" href="#evidence">Browse files</a>
