@@ -28,6 +28,7 @@ dependencies = [
   "lightgbm>=4.5",
   "x402[fastapi,svm]>=2,<3",
   "cdp-sdk>=1,<2",
+  "markdown-it-py>=4.2,<5",
 ]
 
 [project.optional-dependencies]

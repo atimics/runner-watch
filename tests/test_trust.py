@@ -136,3 +136,55 @@ def test_a_clause_that_applies_only_in_one_case_says_so():
     assert trust.describe_clause(clause, {}) == (
         "days_since_annual_report at most 490 days, when foreign_issuer is true"
     )
+
+
+def test_research_has_a_public_index_and_the_complete_investigation(client):
+    from runner_web import main
+    from runner_web.trust_research import publication
+
+    site = TestClient(main.app, base_url=main.TRUST_ORIGIN, follow_redirects=False)
+    index = site.get("/research")
+    report = site.get("/research/metalex-revenue")
+    assert index.status_code == report.status_code == 200
+    assert 'href="/research/metalex-revenue"' in index.text
+    assert 'href="/research"' in report.text
+    assert 'class="market-switcher"' not in report.text
+    assert "106,062.44" in report.text
+    record = publication(main.ROOT)
+    assert len(record["sections"]) == 12
+    assert len(record["sources"]) >= 76
+    for source in record["sources"]:
+        assert source["url"].startswith("https://")
+        assert f'href="{source["url"]}"' in report.text
+    for section in record["sections"]:
+        assert f'id="{section["id"]}"' in report.text
+    assert record["digest"] in report.text
+    assert "What would reconcile the $2.4 million?" in report.text
+
+
+def test_research_archive_and_individual_evidence_agree(client):
+    from hashlib import sha256
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from runner_web import main
+    from runner_web.trust_research import ARCHIVE, publication
+
+    base = "/research/metalex-revenue/evidence/"
+    archive = client.get(base + ARCHIVE)
+    assert archive.status_code == 200
+    assert archive.headers["content-type"] == "application/zip"
+    record = publication(main.ROOT)
+    assert sha256(archive.content).hexdigest() == record["digest"]
+    with ZipFile(BytesIO(archive.content)) as bundle:
+        assert len(record["files"]) == len(bundle.namelist()) == 16
+        for entry in record["files"]:
+            name = entry["name"]
+            response = client.get(base + name)
+            assert response.status_code == 200
+            assert response.headers["content-disposition"] == f'attachment; filename="{name}"'
+            assert response.content == bundle.read(name)
+            assert len(response.content) == entry["size"]
+    assert client.head(base + ARCHIVE).headers["content-length"] == str(len(archive.content))
+    for name in ("missing.csv", ".env", "trust.html", "%2e%2e%2fpyproject.toml"):
+        assert client.get(base + name).status_code == 404

@@ -1,0 +1,126 @@
+{% extends "mobile_base.html" %}
+{% set headline = "MetaLeX reports $2.4 million in deal revenue. We followed its biggest customer’s money." %}
+{% set report = "/research/metalex-revenue" %}
+{% set downloads = report ~ "/evidence/" %}
+{% set archive = downloads ~ "metalex-investigation.zip" %}
+{% set canonical = "https://trust.rati.chat" ~ (report if article else "/research") %}
+{% set description = "One payment from MetaDAO was more than 92 times the USDC fees we traced from outside issuers’ fundraising settlements through September 3, 2026." %}
+{% block app_class %}research-page{% endblock %}
+{% block title %}{{ headline if article else "Research" }} | RATi Trust{% endblock %}
+{% block page_description %}
+  <meta name="description" content="{{ description }}">
+  <link rel="canonical" href="{{ canonical }}">
+  <meta property="og:type" content="{{ 'article' if article else 'website' }}">
+  <meta property="og:url" content="{{ canonical }}">
+  <meta property="og:title" content="{{ headline if article else 'RATi Trust Research' }}">
+  <meta property="og:description" content="{{ description }}">
+{% endblock %}
+{% block product_head %}
+  <link rel="stylesheet" href="/static/research.css?v={{ static_version }}">
+  <link rel="stylesheet" href="/static/research-charts.css?v={{ static_version }}">
+{% endblock %}
+{% block scripts %}
+  <script src="/static/research-charts.js?v={{ static_version }}" defer></script>
+{% endblock %}
+{% block bottom_nav %}{% endblock %}
+
+{% macro issue() %}
+  <div class="rs-issue">
+    <span>Investigation</span>
+    <time datetime="2026-12-17">December 17, 2026</time>
+  </div>
+{% endmacro %}
+{% macro evidence_link() %}
+  <a class="rs-save" download href="{{ archive }}">
+    <svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
+      <path d="M10 2v11m-5-5 5 5 5-5M3 13v4h14v-4"/>
+    </svg>
+    Download evidence <span>ZIP</span>
+  </a>
+{% endmacro %}
+
+{% block content %}
+<main class="rs-wrap">
+  <nav class="rs-bar" aria-label="RATi Trust">
+    <a class="rs-brand" href="/trust"><img src="/static/favicon.svg" alt="" width="26" height="26"> RATi Trust</a>
+    <a href="/trust">Rules</a>
+    <a href="/research" aria-current="{{ 'location' if article else 'page' }}">Research</a>
+  </nav>
+  {% if not article %}
+  <header class="rs-cover">
+    <h1>Research</h1>
+    <p>Independent investigations into how crypto companies earn and spend money.</p>
+  </header>
+  <article class="rs-feature">
+    <div>
+      {{ issue() }}
+      <h2><a href="{{ report }}">{{ headline }}</a></h2>
+      <p>{{ description }}</p>
+      <div class="rs-actions">
+        <a class="rs-read" href="{{ report }}">Read investigation <span aria-hidden="true">→</span></a>
+        {{ evidence_link() }}
+      </div>
+    </div>
+    <div data-research-chart="payments"></div>
+  </article>
+  {% else %}
+  <article>
+    <header class="rs-cover rs-title">
+      {{ issue() }}
+      <h1>{{ headline }}</h1>
+      <p>Three January payments name MetaLeX and total 106,062.44 USDC. The customer’s records confirm the business and leave the full $2.4 million unresolved.</p>
+      <div class="rs-actions">
+        {{ evidence_link() }}
+        <a class="rs-link" href="#evidence">Browse files</a>
+      </div>
+    </header>
+    <div class="rs-grid">
+      <nav class="rs-contents" aria-label="Investigation sections">
+        <strong>In this investigation</strong>
+        {% set labels = ["Named payments", "The advance", "Token sales", "MetaDAO’s books", "Everclear", "Other payments", "Platform users", "Treasury outflows", "The platform", "Deployments", "Open questions"] %}
+        {% for section in sections if section.title %}
+          <a href="#{{ section.id }}">{{ labels[loop.index0] | default(section.title) }}</a>
+        {% endfor %}
+        <a href="#evidence">Evidence files</a>
+      </nav>
+      <div class="rs-story">
+        {% for section in sections %}
+          <section id="{{ section.id }}">
+            {% if section.title %}<h2>{{ section.title }}</h2>{% endif %}
+            <div class="rs-copy">{{ section.html | safe }}</div>
+            {% if section.id == 'intro' %}<div data-research-chart="payments"></div>
+            {% elif section.id == 'section-4' %}<div data-research-chart="royalties"></div>
+            {% elif section.id == 'section-8' %}<div data-research-chart="treasury"></div>
+            {% endif %}
+          </section>
+        {% endfor %}
+        <section id="evidence">
+          <h2>Evidence files</h2>
+          {{ evidence_link() }}
+          <p class="rs-digest">{{ zip_size | filesizeformat }} &nbsp; SHA-256 <code>{{ digest }}</code></p>
+          <ul class="rs-files">
+            {% for file in files if file.name != "metalex-investigation.zip" %}
+              <li><a href="{{ downloads }}{{ file.name }}" download>
+                <span>{{ file.name }}</span><small>{{ file.size | filesizeformat }}</small>
+              </a></li>
+            {% endfor %}
+          </ul>
+          <details class="rs-sources">
+            <summary>Source links ({{ sources | length }})</summary>
+            <ol>
+              {% for source in sources %}
+                <li><a href="{{ source.url }}">{{ source.label }} <small>{{ source.domain }}</small></a></li>
+              {% endfor %}
+            </ol>
+          </details>
+        </section>
+      </div>
+    </div>
+  </article>
+  {% endif %}
+  <footer class="rs-bar">
+    <span>Independent research carries no RATi rating.</span>
+    <a href="#app-content">Back to top ↑</a>
+  </footer>
+</main>
+{% endblock %}
