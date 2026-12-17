@@ -3692,6 +3692,38 @@ def trust_page(
     )
 
 
+@app.get("/research", response_class=HTMLResponse)
+@app.get("/research/metalex-revenue", response_class=HTMLResponse)
+def trust_research_page(
+    request: Request,
+    runner_session: str | None = Cookie(default=None),
+) -> HTMLResponse:
+    from runner_web.trust_research import publication
+
+    enforce_rate(request, "trust", limit=120, seconds=60)
+    return templates.TemplateResponse(
+        request=request,
+        name="research.html",
+        context=page_context(
+            request,
+            runner_session,
+            nav_product="trust",
+            suppress_release_notice=True,
+            article=request.url.path.endswith("/metalex-revenue"),
+            **publication(ROOT),
+        ),
+    )
+
+
+@app.get("/research/metalex-revenue/evidence/{filename}")
+@app.head("/research/metalex-revenue/evidence/{filename}", include_in_schema=False)
+def trust_research_download(request: Request, filename: str) -> Response:
+    from runner_web.trust_research import download
+
+    enforce_rate(request, "trust", limit=120, seconds=60)
+    return download(ROOT, filename)
+
+
 RATIFICATION_MARKETS = {"stock", "memecoin"}
 
 
