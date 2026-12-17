@@ -12,7 +12,7 @@
     return el;
   }
 
-  function draw(parent, tag, attrs, label) {
+  function draw(parent, tag, attrs = {}, label) {
     const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
     for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value);
     if (label) el.textContent = label;
