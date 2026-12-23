@@ -59,7 +59,7 @@ def build_daily_profile(
     clean.index = pd.to_datetime(clean.index)
     completed = clean[clean.index.date < now_et.date()]
     if completed.empty:
-        completed = clean.iloc[:-1] if len(clean) > 1 else clean
+        return None
     completed = completed.tail(260)
     close = _column(completed, "Close").dropna()
     high = _column(completed, "High").dropna()
@@ -206,9 +206,10 @@ def analyze_ticker(
     typical_price = (
         _column(current, "High") + _column(current, "Low") + _column(current, "Close")
     ) / 3
-    vwap_weights = current_volume.reindex(typical_price.index).fillna(0)
+    # Keep the full session volume, but weight only bars with a complete price.
+    vwap_weights = current_volume.where(typical_price.notna(), 0)
     vwap = (
-        float((typical_price.fillna(0) * vwap_weights).sum() / vwap_weights.sum())
+        float((typical_price * vwap_weights).sum() / vwap_weights.sum())
         if float(vwap_weights.sum()) > 0
         else price
     )
