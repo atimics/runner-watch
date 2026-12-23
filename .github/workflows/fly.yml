@@ -41,7 +41,33 @@ jobs:
           done
       - run: node --test
         working-directory: cloudflare-router
-      - run: uv run pip-audit --local --skip-editable --progress-spinner off --timeout 10 --vulnerability-service osv
+      - name: Audit Python dependencies
+        shell: bash
+        run: |
+          # Temporary exceptions approved for #659. Re-audit without exceptions on
+          # expiry, any version change, or use of the affected APIs in tracked code.
+          exceptions=()
+          allow_unused_api() {
+            local package="$1" pinned="$2" advisory="$3" pattern="$4" installed
+            installed="$(uv run python -c 'from importlib.metadata import version; import sys; print(version(sys.argv[1]))' "$package")"
+            [[ "$installed" == "$pinned" ]] || return 0
+            if git grep -inE "$pattern" -- '*.py' '*.ipynb'; then
+              return 0
+            else
+              # Only a clean no-match qualifies. A scan error must fail the job.
+              [[ $? == 1 ]] || return 1
+            fi
+            echo "::warning::$advisory in $package $pinned temporarily accepted until 2027-01-15 UTC. Recheck upstream releases."
+            exceptions+=(--ignore-vuln "$advisory")
+          }
+          today="$(date -u +%Y%m%d)"
+          if [[ "$today" =~ ^[0-9]{8}$ && "$today" < 20270115 ]]; then
+            # Crafted text model during LightGBM SHAP prediction.
+            allow_unused_api lightgbm 4.7.0 CVE-2026-92786 'pred_contrib|predict_contrib|shap_values|TreeExplainer|C_API_PREDICT_CONTRIB'
+            # Pillow integer division and modulo through ImageMath.
+            allow_unused_api Pillow 13.0.0 CVE-2026-137940 'ImageMath|_imagingmath'
+          fi
+          uv run pip-audit --local --skip-editable --progress-spinner off --timeout 10 --vulnerability-service osv "${exceptions[@]}"
       - run: docker compose -f compose.local.yml config --quiet
 
   unit:
