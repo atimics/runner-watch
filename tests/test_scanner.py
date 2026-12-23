@@ -58,6 +58,36 @@ def test_daily_profile_does_not_use_partial_current_day() -> None:
     assert profile.previous_close != 9999
 
 
+def test_daily_profile_requires_a_prior_session() -> None:
+    now = datetime(2026, 8, 24, 10, 30, tzinfo=EASTERN)
+    frame = pd.DataFrame(
+        {"High": 1.01, "Low": 0.99, "Close": 1.0, "Volume": 1000},
+        index=pd.date_range("2026-08-24", periods=2, tz=EASTERN),
+    )
+    assert build_daily_profile("NEW", frame.iloc[:1], now) is None
+    assert build_daily_profile("NEW", frame, now) is None
+
+
+def test_incomplete_bar_counts_toward_session_volume_but_not_vwap() -> None:
+    now = datetime(2026, 8, 24, 9, 40, tzinfo=EASTERN)
+    daily = build_daily_profile("SPRK", FakeMarketData(now).daily(["SPRK"]).frames["SPRK"], now)
+    assert daily is not None
+    frame = pd.DataFrame(
+        {
+            "Open": [1.0, 1.0],
+            "High": [None, 1.01],
+            "Low": [0.99, 0.99],
+            "Close": [1.0, 1.0],
+            "Volume": [9000, 1000],
+        },
+        index=pd.date_range("2026-08-24 09:30", periods=2, freq="5min", tz=EASTERN),
+    )
+    snapshot = analyze_ticker("SPRK", daily, frame, now)
+    assert snapshot is not None
+    assert snapshot.session_volume == 10_000
+    assert snapshot.vwap_position_pct == 0.0
+
+
 def test_chart_structure_has_gravity_and_fixed_fibonacci_anchors() -> None:
     index = pd.date_range("2026-08-24 09:30", periods=14, freq="5min", tz=EASTERN)
     close = [10, 10.2, 10.5, 11, 12, 11.5, 11, 11.4, 12, 13, 12.6, 12, 11.8, 12.1]
