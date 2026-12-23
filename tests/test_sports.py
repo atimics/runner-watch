@@ -2002,8 +2002,9 @@ def test_sports_flash_uses_a_sports_only_contract_and_frozen_numbers(monkeypatch
         web_main._normalize_sports_openrouter_report(invented, evidence)
 
 
+@pytest.mark.parametrize("ending", ["win", "canceled", "abandoned", "missing_score", "tie"])
 def test_sports_flash_uses_the_shared_daily_report_lifecycle(
-    sports_db, monkeypatch: pytest.MonkeyPatch
+    sports_db, monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
     event = normalize_event("mlb", sample_event())
     assert event is not None
@@ -2087,13 +2088,32 @@ def test_sports_flash_uses_the_shared_daily_report_lifecycle(
 
     final_event = normalize_event("mlb", sample_event(completed=True))
     assert final_event is not None
+    if ending == "canceled":
+        final_event.update(status="pre", status_detail="Canceled", completed=False)
+    elif ending == "abandoned":
+        final_event["status_detail"] = "Abandoned"
+    elif ending == "missing_score":
+        final_event["away"]["score"] = None
+    elif ending == "tie":
+        final_event["away"]["score"] = final_event["home"]["score"]
     store_events([final_event])
     assert settle_sports_ai_forecasts() == 1
+    assert settle_sports_ai_forecasts() == 0
     settled_report = web_main.get_commission(str(commission["public_id"]))
     assert settled_report is not None
-    assert settled_report["sports_forecast"]["result"] == "win"
-    assert settled_report["sports_forecast"]["brier_score"] == pytest.approx(0.1521)
+    forecast = settled_report["sports_forecast"]
     tournament = sports_ai_tournament("mlb")
+    slot = tournament["slots"][0]
+    assert slot["open"] == 0
+    if ending != "win":
+        assert forecast["result"] == "void"
+        assert forecast["brier_score"] is None
+        assert slot["scored"] == 0
+        assert slot["accuracy"] is None
+        return
+
+    assert forecast["result"] == "win"
+    assert forecast["brier_score"] == pytest.approx(0.1521)
     assert len(tournament["slots"]) == 4
     assert tournament["slots"][0]["status"] == "champion"
     assert tournament["slots"][0]["scored"] == 1

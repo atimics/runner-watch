@@ -1928,39 +1928,54 @@ def store_events(events: list[dict[str, Any]], observed_at: datetime | None = No
     return len(events)
 
 
+_TERMINAL_EVENT_SQL = """
+(
+    e.completed=1 OR lower(e.status)='post' OR
+    lower(e.status) IN ('cancelled','canceled','abandoned','no contest') OR
+    lower(e.status_detail) LIKE '%%cancelled%%' OR
+    lower(e.status_detail) LIKE '%%canceled%%' OR
+    lower(e.status_detail) LIKE '%%abandoned%%' OR
+    lower(e.status_detail) LIKE '%%no contest%%'
+)
+"""
+
+
+def _event_outcome(row: Any) -> str | None:
+    """Resolve the game before applying each ledger's tie and payout rules."""
+    status = str(row["event_status"] or "").lower()
+    detail = str(row["event_status_detail"] or "").lower()
+    if any(
+        marker in f"{status} {detail}"
+        for marker in ("cancelled", "canceled", "abandoned", "no contest")
+    ):
+        return "void"
+    home = _number(row["home_score"])
+    away = _number(row["away_score"])
+    if not row["completed"] or home is None or away is None:
+        return "void" if status == "post" else None
+    if home == away:
+        return "tie"
+    return "home" if home > away else "away"
+
+
 def settle_picks() -> int:
     current = datetime.now(UTC)
     timestamp = _iso(current)
     settled = 0
     with connection() as database:
         rows = database.execute(
-            """
+            f"""
             SELECT p.*,e.home_score,e.away_score,e.completed,e.status AS event_status,
                    e.status_detail AS event_status_detail
             FROM sports_picks p JOIN sports_events e ON e.id=p.event_id
-            WHERE p.status='open' AND (
-                e.completed=1 OR lower(e.status)='post' OR
-                lower(e.status) IN ('cancelled','canceled','abandoned','no contest') OR
-                lower(e.status_detail) LIKE '%%cancelled%%' OR
-                lower(e.status_detail) LIKE '%%canceled%%' OR
-                lower(e.status_detail) LIKE '%%abandoned%%' OR
-                lower(e.status_detail) LIKE '%%no contest%%'
-            )
+            WHERE p.status='open' AND {_TERMINAL_EVENT_SQL}
             """
         ).fetchall()
         for row in rows:
-            home_score = _number(row["home_score"])
-            away_score = _number(row["away_score"])
-            status = str(row["event_status"] or "").lower()
-            status_detail = str(row["event_status_detail"] or "").lower()
-            explicitly_void = any(
-                marker in f"{status} {status_detail}"
-                for marker in ("cancelled", "canceled", "abandoned", "no contest")
-            )
-            terminal_without_result = status == "post" and (
-                not bool(row["completed"]) or home_score is None or away_score is None
-            )
-            if explicitly_void or terminal_without_result:
+            winner = _event_outcome(row)
+            if winner is None:
+                continue
+            if winner == "void":
                 changed = database.execute(
                     """
                     UPDATE sports_picks SET status='void',result='void',return_units=0,
@@ -1970,14 +1985,9 @@ def settle_picks() -> int:
                 )
                 settled += max(changed.rowcount, 0)
                 continue
-            if not bool(row["completed"]):
-                continue
-            if home_score is None or away_score is None:
-                continue
-            if home_score == away_score:
+            if winner == "tie":
                 result, units = "push", 0.0
             else:
-                winner = "home" if home_score > away_score else "away"
                 if str(row["selection"]) == winner:
                     odds = int(row["american_odds"])
                     result = "win"
@@ -2012,25 +2022,24 @@ def settle_sports_ai_forecasts() -> int:
     settled = 0
     with connection() as database:
         rows = database.execute(
-            """
-            SELECT f.*,e.home_score,e.away_score
+            f"""
+            SELECT f.*,e.home_score,e.away_score,e.completed,e.status AS event_status,
+                   e.status_detail AS event_status_detail
             FROM sports_ai_forecasts f
             JOIN sports_events e ON e.id=f.event_id
-            WHERE f.status='open' AND e.completed=1
+            WHERE f.status='open' AND {_TERMINAL_EVENT_SQL}
             """
         ).fetchall()
         for row in rows:
-            home_score = _number(row["home_score"])
-            away_score = _number(row["away_score"])
-            if home_score is None or away_score is None:
+            winner = _event_outcome(row)
+            if winner is None:
                 continue
-            if home_score == away_score:
+            if winner in {"void", "tie"}:
                 status, result, brier = "void", "void", None
             else:
-                home_won = home_score > away_score
+                home_won = winner == "home"
                 brier = round((float(row["home_probability"]) - int(home_won)) ** 2, 6)
                 selection = str(row["selection"])
-                winner = "home" if home_won else "away"
                 result = "pass" if selection == "pass" else "win" if selection == winner else "loss"
                 status = "settled"
             changed = database.execute(
