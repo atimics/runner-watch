@@ -67,6 +67,14 @@
     if (serverEmpty) serverEmpty.hidden = showEmpty;
     filterControls();
   }
+  function refreshBoardStatus(next) {
+    const markets = document.querySelector('.topbar .markets');
+    const header = next.querySelector('.topbar');
+    if (!markets || !header) return;
+    const labels = '.clock, .fresh';
+    markets.parentElement.querySelectorAll(labels).forEach(el => el.remove());
+    markets.after(...header.querySelectorAll(labels));
+  }
   function refreshTagFilters(next) {
     const current = document.querySelector('[data-tag-filters]');
     const focused = current?.contains(document.activeElement)
@@ -466,6 +474,7 @@
         surface.replaceWith(content);
       }
       updateQuoteAges();
+      refreshBoardStatus(next);
       refreshTagFilters(next);
       applyTagFilter();
       // Surface replacement contains fresh SVG shells. Repaint saved histories
@@ -616,7 +625,14 @@
         const html = await response.text();
         if (current !== version) return;
         const doc = new DOMParser().parseFromString(html, 'text/html');
-        const rows = [...doc.querySelectorAll('.ticker-list a.ticker:not([hidden])')].map(link => safe({href:link.getAttribute('href'),name:link.querySelector('.ticker-name strong')?.textContent,subtitle:link.querySelector('.ticker-name small')?.textContent})).filter(Boolean);
+        const rows = [...doc.querySelectorAll('.ticker-list a.ticker:not([hidden])')].map(link => {
+          const teams = [...link.querySelectorAll('.sports-team')].map(team => team.textContent.trim());
+          return safe({
+            href: link.getAttribute('href'),
+            name: teams.join(' · ') || link.querySelector('.ticker-name strong')?.textContent,
+            subtitle: link.querySelector('.ticker-name small')?.textContent,
+          });
+        }).filter(Boolean);
         render(rows.slice(0,8), 'Matches', rows.length ? '' : 'Try another name or symbol.');
       } catch (error) {
         if (current === version && error.name !== 'AbortError') render([], 'Matches', 'Press Enter to search.');

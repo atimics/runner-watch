@@ -1052,25 +1052,59 @@ def test_search_remembers_viewed_items_and_clears_history(page, market):
     expect(page.locator(".search-popup")).to_be_hidden()
 
 
+def test_board_refresh_updates_status_without_interrupting_search(page: Page, monkeypatch):
+    page.clock.install()
+    clock = {
+        "session": "regular",
+        "eastern_now": "2026-08-24T15:59:00",
+        "label": "Regular",
+        "data_note": "Live",
+        "scanner_active": True,
+    }
+    monkeypatch.setitem(fixtures.web.templates.env.globals, "market_clock", clock)
+    screen = listing("stocks", [])
+    screen["updated_label"] = "1m ago"
+    open_screen(page, screen)
+    expect(page.locator(".topbar .clock")).to_contain_text("REG")
+    search = page.get_by_role("combobox")
+    search.focus()
+    clock.update(session="after", eastern_now="2026-08-24T16:00:00")
+    screen["updated_label"] = "2m ago"
+    page.route(
+        "http://app.test/",
+        lambda route: route.fulfill(content_type="text/html", body=fixtures.render(screen)),
+    )
+    page.clock.fast_forward(60000)
+    expect(page.locator(".topbar .clock b")).to_have_text("AH")
+    expect(page.locator(".topbar .clock")).to_contain_text("16:00 ET")
+    expect(page.locator(".topbar .fresh")).to_contain_text("2m ago")
+    expect(search).to_be_focused()
+    screen["updated_label"] = ""
+    page.clock.fast_forward(60000)
+    expect(page.locator(".topbar .fresh")).to_have_count(0)
+    expect(search).to_be_focused()
+
+
+@pytest.mark.parametrize("market,query", [("stocks", "TE"), ("sports", "NYK")])
 @pytest.mark.parametrize("width", [390, 1280])
-def test_search_typeahead_keyboard_and_mobile_layout(page, width, tmp_path):
+def test_search_typeahead_keyboard_and_mobile_layout(page, width, market, query, tmp_path):
     page.set_viewport_size({"width": width, "height": 844})
-    open_screen(page, listing("stocks", []))
-    matches = listing("stocks", [fixtures.sample("stocks")])
+    open_screen(page, listing(market, []))
+    matches = listing(market, [fixtures.sample(market)])
     page.route(
         "http://app.test/?*",
         lambda route: route.fulfill(content_type="text/html", body=fixtures.render(matches)),
     )
     search = page.get_by_role("combobox")
-    search.fill("TE")
+    search.fill(query)
     expect(page.get_by_role("option")).to_have_count(1)
     expect(page.get_by_role("option")).to_contain_text(matches["rows"][0]["name"])
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    page.screenshot(path=str(tmp_path / f"search-{width}.png"))
+    page.screenshot(path=str(tmp_path / f"search-{market}-{width}.png"))
     search.press("ArrowDown")
     expect(page.get_by_role("option")).to_have_attribute("aria-selected", "true")
     href = matches["rows"][0]["href"]
-    page.route(f"http://app.test{href}", lambda route: route.fulfill(body="Selected stock"))
+    page.route(f"http://app.test{href}", lambda route: route.fulfill(body="Selected result"))
     search.press("Enter")
     expect(page).to_have_url(f"http://app.test{href}")
 
