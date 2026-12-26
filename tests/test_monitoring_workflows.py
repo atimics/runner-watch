@@ -57,7 +57,7 @@ PROBES = {
 }
 
 
-@pytest.mark.parametrize("failed", ["", *PROBES])
+@pytest.mark.parametrize("failed", ["", "*", *PROBES])
 def test_probes_are_independent_and_report_each_failure(tmp_path: Path, failed: str) -> None:
     command = _workflow("uptime.yml")["jobs"]["monitor"]["steps"][-1]["run"]
     (tmp_path / "scripts").mkdir()
@@ -65,7 +65,7 @@ def test_probes_are_independent_and_report_each_failure(tmp_path: Path, failed: 
         stub = tmp_path / name
         stub.write_text(
             '#!/bin/sh\nfor url do :; done\necho "$url" >> checks\n'
-            'printf ok\ntest "$url" != "$FAILED"\n'
+            'printf x\ntest "$FAILED" != "*" && test "$url" != "$FAILED"\n'
         )
         stub.chmod(0o700)
     result = subprocess.run(
@@ -78,9 +78,11 @@ def test_probes_are_independent_and_report_each_failure(tmp_path: Path, failed: 
     )
     assert sorted((tmp_path / "checks").read_text().splitlines()) == sorted(PROBES)
     assert result.returncode == (1 if failed else 0)
-    if failed:
-        assert result.stdout.count("::error") == 1
-        assert f"\n::error title={PROBES[failed]}::" in result.stdout
+    assert result.stdout.startswith("x" * len(PROBES))
+    errors = [label for url, label in PROBES.items() if failed in ("*", url)]
+    assert result.stdout.count("::error") == len(errors)
+    for label in errors:
+        assert f"\n::error title={label}::Production probe failed\n" in result.stdout
 
 
 def test_hourly_screens_keep_manual_route_and_failure_evidence() -> None:

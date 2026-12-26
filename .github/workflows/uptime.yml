@@ -51,16 +51,16 @@ jobs:
           scripts/smoke-production https://sports.rati.chat &
           sports=$!
 
-          status=0
+          failures=()
           result() {
-            if ! wait "$1"; then
-              printf '\n::error title=%s::Production probe failed\n' "$2"
-              status=1
-            fi
+            wait "$1" || failures+=("$2")
           }
           result "$workers" "Check worker and trainer health"
           result "$runners_data" "Check feed freshness (runners)"
           result "$sports_data" "Check feed freshness (sports)"
           result "$runners" "Check production (runners)"
           result "$sports" "Check production (sports)"
-          exit "$status"
+          if (( ${#failures[@]} )); then
+            printf '\n::error title=%s::Production probe failed\n' "${failures[@]}"
+            exit 1
+          fi
