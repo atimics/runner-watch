@@ -85,7 +85,7 @@ jobs:
           python-version: "3.13"
           enable-cache: true
       - run: uv sync --locked --extra dev
-      # Coverage is measured on main only (the combine job below gates it), so
+      # Coverage is measured on main only (the final job gates it), so
       # pull-request shards skip the tracing that roughly doubles the run.
       - name: Run the unit tests
         env:
@@ -173,63 +173,6 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # Coverage stays a hard deploy gate. The shards each upload their partial
-  # data, and this job combines them and enforces the threshold. It runs on
-  # main only, so pull requests keep the fast untraced shards.
-  coverage:
-    name: Coverage gate
-    needs: [unit]
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
-        with:
-          python-version: "3.13"
-          enable-cache: true
-      - run: uv sync --locked --extra dev
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          pattern: "coverage-*"
-          path: coverage-data
-          merge-multiple: true
-      - name: Combine shard coverage and enforce the threshold
-        run: |
-          uv run --no-sync coverage combine coverage-data/coverage-*
-          uv run --no-sync coverage report --fail-under=68
-
-  evidence:
-    name: Replay evidence
-    needs: [unit, browser]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
-        with:
-          python-version: "3.13"
-          enable-cache: true
-      - run: uv sync --locked --extra dev
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          pattern: "*-results-*"
-          path: reports
-          merge-multiple: true
-      - name: Record replay quality evidence
-        run: uv run python scripts/record-replay-quality.py --reports reports/*.xml --output replay-quality.json
-        env:
-          REPLAY_REVIEWED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Save replay quality evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: memecoin-replay-quality
-          path: |
-            replay-quality.json
-            reports/*.xml
-
   container:
     name: Container tests
     runs-on: ubuntu-latest
@@ -273,20 +216,58 @@ jobs:
 
   test:
     name: Test and lint
-    needs: [lint, unit, browser, trading-postgres, evidence, coverage, container]
+    needs: [lint, unit, browser, trading-postgres, container]
     if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 10
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - run: uv sync --locked --extra dev
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: "*-results-*"
+          path: reports
+          merge-multiple: true
+      - name: Record replay quality evidence
+        id: evidence
+        run: uv run --no-sync python scripts/record-replay-quality.py --reports reports/*.xml --output replay-quality.json
+        env:
+          REPLAY_REVIEWED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Save replay quality evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: memecoin-replay-quality
+          path: |
+            replay-quality.json
+            reports/*.xml
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        id: coverage_files
+        if: "!cancelled() && github.event_name != 'pull_request' && needs.unit.result == 'success'"
+        with:
+          pattern: "coverage-*"
+          path: coverage-data
+          merge-multiple: true
+      - name: Combine shard coverage and enforce the threshold
+        id: coverage
+        if: "!cancelled() && steps.coverage_files.outcome == 'success'"
+        run: |
+          uv run --no-sync coverage combine coverage-data/coverage-*
+          uv run --no-sync coverage report --fail-under=68
       - name: Require every test job
+        if: always()
         env:
           EVENT_NAME: ${{ github.event_name }}
           LINT_RESULT: ${{ needs.lint.result }}
           UNIT_RESULT: ${{ needs.unit.result }}
           BROWSER_RESULT: ${{ needs.browser.result }}
           TRADING_POSTGRES_RESULT: ${{ needs.trading-postgres.result }}
-          EVIDENCE_RESULT: ${{ needs.evidence.result }}
-          COVERAGE_RESULT: ${{ needs.coverage.result }}
+          EVIDENCE_RESULT: ${{ steps.evidence.outcome }}
+          COVERAGE_RESULT: ${{ steps.coverage.outcome }}
           CONTAINER_RESULT: ${{ needs.container.result }}
         run: |
           test "$LINT_RESULT" = "success"
