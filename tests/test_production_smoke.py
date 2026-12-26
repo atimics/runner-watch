@@ -105,23 +105,32 @@ def test_parallel_deploy_gate_requires_every_job_to_succeed() -> None:
     workflow = yaml.safe_load((Path(__file__).parents[1] / ".github/workflows/fly.yml").read_text())
     jobs = workflow["jobs"]
     gate = jobs["test"]
-    always_required = ["lint", "unit", "browser", "trading-postgres", "evidence", "container"]
-    assert set(gate["needs"]) == {*always_required, "coverage"}
+    upstream = ["lint", "unit", "browser", "trading-postgres", "container"]
+    assert gate["name"] == "Test and lint"
+    assert set(gate["needs"]) == set(upstream)
     assert gate["if"] == "always()"
     assert jobs["deploy"]["needs"] == "test"
     assert "needs" not in jobs["lint"] and "needs" not in jobs["container"]
-    # Evidence merges the test reports, so it waits for them but nothing else.
-    assert jobs["evidence"]["needs"] == ["unit", "browser"]
-    # Coverage is the expensive gate: the unit shards feed a combine job that
-    # runs on main only, so pull requests skip it and main must pass it.
-    assert jobs["coverage"]["if"] == "github.event_name != 'pull_request'"
-    assert jobs["coverage"]["needs"] == ["unit"]
+    assert "coverage" not in jobs and "evidence" not in jobs
     shard_command = jobs["unit"]["steps"][3]["run"]
     assert "--splits 5" in shard_command and "--no-cov" in shard_command
-    combine_command = jobs["coverage"]["steps"][-1]["run"]
+    steps = {step["id"]: step for step in gate["steps"] if "id" in step}
+    assert "scripts/record-replay-quality.py" in steps["evidence"]["run"]
+    assert "if" not in steps["evidence"]
+    assert steps["coverage_files"]["if"] == (
+        "!cancelled() && github.event_name != 'pull_request' && needs.unit.result == 'success'"
+    )
+    assert steps["coverage"]["if"] == "!cancelled() && steps.coverage_files.outcome == 'success'"
+    combine_command = steps["coverage"]["run"]
     assert "coverage combine" in combine_command
     assert "coverage report --fail-under=68" in combine_command
-    command = gate["steps"][0]["run"]
+    verdict = gate["steps"][-1]
+    assert verdict["if"] == "always()"
+    assert verdict["env"]["EVIDENCE_RESULT"] == "${{ steps.evidence.outcome }}"
+    assert verdict["env"]["COVERAGE_RESULT"] == "${{ steps.coverage.outcome }}"
+    assert all("continue-on-error" not in step for step in gate["steps"])
+    command = verdict["run"]
+    always_required = [*upstream, "evidence"]
 
     def gate_result(values: dict[str, str]) -> int:
         return subprocess.run(
@@ -138,9 +147,11 @@ def test_parallel_deploy_gate_requires_every_job_to_succeed() -> None:
     assert gate_result(main) == 0
     # A skipped coverage job must not satisfy the deploy gate on main.
     assert gate_result({**main, "COVERAGE_RESULT": "skipped"}) != 0
-    for name in always_required:
-        failing = {**main, f"{name.upper().replace('-', '_')}_RESULT": "failure"}
-        assert gate_result(failing) != 0, name
+    for event in (main, pull_request):
+        for name in always_required:
+            for problem in ("failure", "skipped", "cancelled"):
+                failing = {**event, f"{name.upper().replace('-', '_')}_RESULT": problem}
+                assert gate_result(failing) != 0, name
 
 
 def test_build_identity_is_set_after_reusable_image_layers() -> None:
