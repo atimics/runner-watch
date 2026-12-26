@@ -1,7 +1,10 @@
 """Keep frequent health probes separate from the full production browser sweep."""
 
+import os
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 WORKFLOWS = Path(__file__).parents[1] / ".github" / "workflows"
@@ -17,35 +20,67 @@ def test_five_minute_uptime_preserves_all_http_probes_without_a_browser() -> Non
     assert set(workflow["on"]) == {"schedule", "workflow_dispatch"}
     assert workflow["on"]["schedule"] == [{"cron": "*/5 * * * *"}]
     jobs = workflow["jobs"]
-    assert set(jobs) == {"workers", "data", "monitor", "database"}
+    assert set(jobs) == {"monitor", "database"}
     disk_check = jobs["database"]["steps"][-1]
     assert disk_check["run"] == "python3 scripts/check-database-storage.py --app runner-watch-db"
     assert disk_check["env"]["FLY_API_TOKEN"] == "${{ secrets.FLY_DATABASE_API_TOKEN }}"
     backup = _workflow("backup.yml")["jobs"]["snapshot"]["steps"][-1]
     assert backup["env"]["FLY_API_TOKEN"] == disk_check["env"]["FLY_API_TOKEN"]
-    assert jobs["workers"]["steps"][0]["run"] == (
-        "curl --fail --silent --show-error --max-time 15 --retry 2 --retry-delay 5 "
-        "https://runners.rati.chat/health/workers"
+    assert jobs["database"]["timeout-minutes"] == "4"
+    monitor = jobs["monitor"]
+    assert monitor["timeout-minutes"] == "4"
+    assert "strategy" not in monitor and "secrets." not in str(monitor)
+    checkout, probes = monitor["steps"]
+    assert checkout["with"]["persist-credentials"] == "false"
+    assert probes["if"] == "${{ !cancelled() }}"
+    assert probes["shell"] == "bash"
+    assert (
+        'timeout 120 curl --fail --silent --show-error --max-time 15 --retry 2 --retry-delay 5 "$1"'
+        in probes["run"]
     )
-    assert jobs["data"]["strategy"]["fail-fast"] == "false"
-    assert jobs["data"]["strategy"]["matrix"]["origin"] == [
-        "https://runners.rati.chat",
-        "https://sports.rati.chat",
-    ]
-    assert jobs["data"]["steps"][0]["run"] == (
-        "curl --fail --silent --show-error --max-time 15 --retry 2 --retry-delay 5 "
-        '"${{ matrix.origin }}/health/data"'
-    )
-    assert [step["run"] for step in jobs["monitor"]["steps"] if "run" in step] == [
-        "scripts/smoke-production https://runners.rati.chat",
-        "scripts/smoke-production https://sports.rati.chat",
-    ]
     for job in jobs.values():
-        assert "if" not in job
+        assert "if" not in job and "continue-on-error" not in job
         for step in job["steps"]:
-            assert "if" not in step
+            if step is not probes:
+                assert "if" not in step
+            assert "continue-on-error" not in step
             assert "test-live-screens" not in step.get("run", "")
             assert "setup-uv" not in step.get("uses", "")
+
+
+PROBES = {
+    "https://runners.rati.chat/health/workers": "Check worker and trainer health",
+    "https://runners.rati.chat/health/data": "Check feed freshness (runners)",
+    "https://sports.rati.chat/health/data": "Check feed freshness (sports)",
+    "https://runners.rati.chat": "Check production (runners)",
+    "https://sports.rati.chat": "Check production (sports)",
+}
+
+
+@pytest.mark.parametrize("failed", ["", *PROBES])
+def test_probes_are_independent_and_report_each_failure(tmp_path: Path, failed: str) -> None:
+    command = _workflow("uptime.yml")["jobs"]["monitor"]["steps"][-1]["run"]
+    (tmp_path / "scripts").mkdir()
+    for name in ("timeout", "scripts/smoke-production"):
+        stub = tmp_path / name
+        stub.write_text(
+            '#!/bin/sh\nfor url do :; done\necho "$url" >> checks\n'
+            'printf ok\ntest "$url" != "$FAILED"\n'
+        )
+        stub.chmod(0o700)
+    result = subprocess.run(
+        ["/bin/bash", "-eo", "pipefail", "-c", command],
+        env=dict(os.environ, PATH=str(tmp_path), FAILED=failed),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert sorted((tmp_path / "checks").read_text().splitlines()) == sorted(PROBES)
+    assert result.returncode == (1 if failed else 0)
+    if failed:
+        assert result.stdout.count("::error") == 1
+        assert f"\n::error title={PROBES[failed]}::" in result.stdout
 
 
 def test_hourly_screens_keep_manual_route_and_failure_evidence() -> None:
