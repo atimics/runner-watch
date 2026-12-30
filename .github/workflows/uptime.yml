@@ -37,8 +37,14 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          # Leave time to report failures inside this four-minute job. The
+          # deployment gate retains its longer retry window during rollouts.
+          export SMOKE_ATTEMPTS=3
           health() {
-            timeout 120 curl --fail --silent --show-error --max-time 15 --retry 2 --retry-delay 5 "$1"
+            timeout 120 curl --fail --silent --show-error --max-time 15 --retry 2 --retry-delay 5 "$1" || {
+              echo "Health probe failed: $1" >&2
+              return 1
+            }
           }
           health https://runners.rati.chat/health/workers &
           workers=$!

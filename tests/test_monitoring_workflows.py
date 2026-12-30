@@ -34,6 +34,7 @@ def test_five_minute_uptime_preserves_all_http_probes_without_a_browser() -> Non
     assert checkout["with"]["persist-credentials"] == "false"
     assert probes["if"] == "${{ !cancelled() }}"
     assert probes["shell"] == "bash"
+    assert "export SMOKE_ATTEMPTS=3" in probes["run"]
     assert (
         'timeout 120 curl --fail --silent --show-error --max-time 15 --retry 2 --retry-delay 5 "$1"'
         in probes["run"]
@@ -79,6 +80,9 @@ def test_probes_are_independent_and_report_each_failure(tmp_path: Path, failed: 
     assert sorted((tmp_path / "checks").read_text().splitlines()) == sorted(PROBES)
     assert result.returncode == (1 if failed else 0)
     assert result.stdout.startswith("x" * len(PROBES))
+    for url in PROBES:
+        if "/health/" in url:
+            assert (f"Health probe failed: {url}" in result.stderr) == (failed in ("*", url))
     errors = [label for url, label in PROBES.items() if failed in ("*", url)]
     assert result.stdout.count("::error") == len(errors)
     for label in errors:
