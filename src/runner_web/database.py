@@ -344,11 +344,13 @@ def close_database_pool() -> None:
 
 
 @contextmanager
-def open_database(database_url: str, database_path: Path) -> Iterator[DatabaseConnection]:
+def open_database(
+    database_url: str, database_path: Path, *, pool_timeout: float | None = None
+) -> Iterator[DatabaseConnection]:
     if database_url:
         pool = _pool(database_url)
         started = time.perf_counter()
-        with pool.connection() as raw:
+        with pool.connection(timeout=pool_timeout) as raw:
             record_database_wait((time.perf_counter() - started) * 1000)
             database = DatabaseConnection(raw, "postgres")
             try:
