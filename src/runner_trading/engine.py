@@ -73,6 +73,9 @@ class Trader:
             self.risk_limits()
             self.orders(by_mint)
             self.risk_limits()
+            # A fill can use the last round trip allowance in the same cycle.
+            if self.mode == "paper" and board:
+                ledger.restore_paper_fees(self.identifier, token, self.policy, self.clock())
             self.signals(board)
             self.outcomes()
         except (ProviderError, ValueError, LookupError) as exc:

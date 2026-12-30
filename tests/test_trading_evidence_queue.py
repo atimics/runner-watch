@@ -223,3 +223,25 @@ def test_provider_failure_skips_paid_evidence_but_preserves_baseline_sample(trad
     assert signal["baseline_units"] == "100000000"
     assert signal["baseline_cost_usdc"] == 25_010_000
     assert len(ledger.rows("trading_orders", trader.identifier)) == 1
+
+
+def test_deferred_reason_survives_expiry_and_restart(trading_db):
+    clock, board = {"at": AT}, [candidate()]
+
+    def limited(rows, **kwargs):
+        result = deferred(copy.deepcopy(rows))
+        result[0]["memecoin_assessment"]["coverage"]["swap_state"] = "budget_exhausted"
+        return result
+
+    trader = worker(clock, board, limited)
+    trader.cycle()
+    pending = ledger.rows("trading_signals", trader.identifier)[0]
+    assert pending["reason"] == "Pool swap credit budget exhausted"
+    clock["at"] += timedelta(seconds=181)
+    board[:] = [candidate(at=clock["at"])]
+    worker(clock, board, limited).cycle()
+    skipped = ledger.rows("trading_signals", trader.identifier)[0]
+    assert skipped["state"] == "skipped"
+    assert pending["reason"] in skipped["reason"]
+    assert "Entry quote window ended" in skipped["reason"]
+    assert skipped["evidence_json"] == pending["evidence_json"]

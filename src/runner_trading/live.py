@@ -362,9 +362,11 @@ class Live:
                     "JOIN trading_signals s ON s.account_id=a.id WHERE a.id=? AND s.id=?",
                     (identifier, order["signal_id"]),
                 ).fetchone()
+                balance, committed = ledger.account_fees(db, identifier, self.policy)
                 quote_age = age(quote.get("observed_at"), now)
                 if (
                     not entry
+                    or balance < committed
                     or entry["paused"]
                     or not 0 <= age(entry["observed_at"], now) <= self.policy.entry_timeout_seconds
                     or not 0 <= quote_age <= self.policy.quote_max_age_seconds

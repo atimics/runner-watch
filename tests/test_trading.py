@@ -538,4 +538,24 @@ def test_fee_budget_covers_every_exit_at_max_cost(trading_db):
     clock["at"] += timedelta(seconds=30)
     trader.cycle()
     assert not ledger.rows("trading_positions", trader.identifier, active=True)
-    assert ledger.account(trader.identifier)["sol_lamports"] == trader.policy.min_sol_lamports
+    assert ledger.account(trader.identifier)["sol_lamports"] == trader.policy.initial_sol
+    with db.connection() as conn:
+        refill = conn.execute(
+            "SELECT receipt_json FROM trading_ledger WHERE kind='paper_fee_refill'"
+        ).fetchone()
+    assert json.loads(refill["receipt_json"])["before_lamports"] == trader.policy.min_sol_lamports
+
+
+def test_exit_can_trigger_refill_before_same_cycle_setup(trading_db):
+    trader, clock, board, _ = setup_trader()
+    trader.cycle()
+    clock["at"] += timedelta(seconds=30)
+    trader.cycle()
+    with db.connection() as conn:
+        conn.execute("UPDATE trading_accounts SET sol_lamports=20000000")
+    clock["at"] += timedelta(seconds=30)
+    board[0]["early"]["state"] = "avoid"
+    board.append(candidate(clock["at"], token_address="next", id="next"))
+    assert trader.cycle()["state"] == "ok"
+    pending = ledger.rows("trading_orders", trader.identifier, active=True)
+    assert [(o["mint"], o["side"]) for o in pending] == [("next", "buy")]

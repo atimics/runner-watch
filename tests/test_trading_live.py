@@ -236,7 +236,7 @@ def test_live_signs_only_after_simulation_and_saves_before_send(trading_db):
     assert len(ledger.rows("trading_positions", identifier)) == 1
 
 
-@pytest.mark.parametrize("gate", ["pause", "quote", "route", "signal"])
+@pytest.mark.parametrize("gate", ["pause", "quote", "route", "signal", "fees"])
 @pytest.mark.parametrize("already_sent", [False, True])
 def test_blocked_buy_only_observes_finality_or_expiry(trading_db, gate, already_sent):
     live, quote, chain, wire = execution()
@@ -258,6 +258,11 @@ def test_blocked_buy_only_observes_finality_or_expiry(trading_db, gate, already_
 
     if gate == "pause":
         ledger.pause(identifier, "Operator pause", AT)
+    if gate == "fees":
+        with connection() as db:
+            db.execute(
+                "UPDATE trading_accounts SET sol_lamports=19999999 WHERE id=?", (identifier,)
+            )
     # Time may advance during the finality checks themselves.
     later = AT + timedelta(seconds=11 if gate == "quote" else 2)
     wire.clock = lambda: later
