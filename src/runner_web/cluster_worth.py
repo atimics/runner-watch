@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
+from collections.abc import Iterator
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from runner_web.db import connection
 from runner_web.entity_view import entity_view
@@ -48,6 +50,61 @@ def _saved_prices(database: Any, tickers: list[str], *, at: datetime | None = No
     return list(prices.values())
 
 
+_FORMS = ",".join("?" for _ in FORMS)
+_VISIBLE = f"form IN ({_FORMS}) AND filed_at<=? AND created_at<=? AND updated_at<=?"
+
+
+def _candidate_accessions(database: Any, ciks: list[str], known_at: str) -> list[str]:
+    """Match all requested CIKs in one pass, returning only primary keys.
+
+    actor_cik alone misses joint filers and individual stake reporters. Compare
+    normalized identities rather than searching every byte for each CIK. Parsed
+    filing events still decide which reporters belong to each transaction.
+    """
+    if database.backend == "postgres":
+        wanted = "SELECT json_array_elements_text(?::json)"
+        evidence = """
+            EXISTS (
+                SELECT 1 FROM jsonb_path_query(
+                    NULLIF(evidence_json, '')::jsonb, '$.*[*].cik'
+                ) AS reporter(cik)
+                WHERE ltrim(reporter.cik #>> '{}', '0') IN (SELECT cik FROM wanted)
+            )
+        """
+    else:
+        wanted = "SELECT value FROM json_each(?)"
+        evidence = " OR ".join(
+            f"""EXISTS (
+                SELECT 1 FROM json_each(NULLIF(evidence_json, ''), '$.{field}') AS reporter
+                WHERE ltrim(json_extract(reporter.value, '$.cik'), '0') IN (SELECT cik FROM wanted)
+            )"""
+            for field in ("owners", "positions")
+        )
+    rows = database.execute(
+        f"WITH wanted(cik) AS ({wanted}) "
+        f"SELECT accession FROM sec_filings WHERE {_VISIBLE} "
+        f"AND (CAST(actor_cik AS TEXT) IN (SELECT cik FROM wanted) OR {evidence})",
+        (json.dumps(ciks), *FORMS, known_at, known_at, known_at),
+    )
+    return [row["accession"] for row in rows]
+
+
+def _filings(
+    column: Literal["ticker", "accession"], keys: list[str], known_at: str
+) -> Iterator[dict]:
+    """Read indexed batches. Release the checkout before decoding any evidence."""
+    for start in range(0, len(keys), 200):
+        batch = keys[start : start + 200]
+        placeholders = ",".join("?" for _ in batch)
+        with connection() as database:
+            rows = database.execute(
+                f"SELECT * FROM sec_filings WHERE {column} IN ({placeholders}) AND {_VISIBLE}",
+                (*batch, *FORMS, known_at, known_at, known_at),
+            ).fetchall()
+        for row in rows:
+            yield dict(row)
+
+
 def cluster_worth(ticker: str) -> dict:
     """Stock -> exact reporting identities -> all of those identities' saved stocks.
 
@@ -63,46 +120,30 @@ def cluster_worths(tickers: list[str], *, at: datetime | None = None) -> dict[st
     if not symbols:
         return {}
     known_at = (at or datetime.now(UTC)).isoformat()
-    forms = ",".join("?" for _ in FORMS)
-    roots_by_symbol: dict[str, list[dict]] = defaultdict(list)
+    people_by_symbol: dict[str, dict[str, dict]] = {symbol: {} for symbol in symbols}
+    all_events: dict[str, dict] = {}
+    roots: set[str] = set()
+    for row in _filings("ticker", symbols, known_at):
+        roots.add(row["accession"])
+        people = people_by_symbol[row["ticker"]]
+        for event in filing_events(row):
+            all_events[event["id"]] = event
+            for person in event["people"]:
+                people.setdefault(person["id"], person)
+
+    all_people = {identity for people in people_by_symbol.values() for identity in people}
+    ciks = sorted(identity[4:] for identity in all_people if identity.startswith("sec:"))
+    if ciks:
+        with connection() as database:
+            candidates = _candidate_accessions(database, ciks, known_at)
+        remaining = [key for key in candidates if key not in roots]
+        for row in _filings("accession", remaining, known_at):
+            for event in filing_events(row):
+                if any(person["id"] in all_people for person in event["people"]):
+                    all_events[event["id"]] = event
+
+    price_symbols = sorted({event["ticker"] for event in all_events.values()})
     with connection() as database:
-        for start in range(0, len(symbols), 200):
-            batch = symbols[start : start + 200]
-            placeholders = ",".join("?" for _ in batch)
-            roots = database.execute(
-                f"SELECT * FROM sec_filings WHERE ticker IN ({placeholders}) "
-                f"AND form IN ({forms}) AND filed_at<=? AND created_at<=? AND updated_at<=?",
-                (*batch, *FORMS, known_at, known_at, known_at),
-            ).fetchall()
-            for row in roots:
-                roots_by_symbol[row["ticker"]].extend(filing_events(dict(row)))
-        people_by_symbol: dict[str, dict[str, dict]] = {}
-        all_people: set[str] = set()
-        all_events: dict[str, dict] = {}
-        for symbol in symbols:
-            people = {}
-            for event in roots_by_symbol[symbol]:
-                all_events[event["id"]] = event
-                for person in event["people"]:
-                    people.setdefault(person["id"], person)
-            people_by_symbol[symbol] = people
-            all_people.update(people)
-        ciks = sorted(int(identity[4:]) for identity in all_people if identity.startswith("sec:"))
-        for start in range(0, len(ciks), 50):
-            batch = ciks[start : start + 50]
-            placeholders = ",".join("?" for _ in batch)
-            matches = " OR ".join("evidence_json LIKE ?" for _ in batch)
-            candidates = database.execute(
-                f"SELECT * FROM sec_filings WHERE form IN ({forms}) "
-                f"AND filed_at<=? AND created_at<=? AND updated_at<=? "
-                f"AND (actor_cik IN ({placeholders}) OR {matches})",
-                (*FORMS, known_at, known_at, known_at, *batch, *(f"%{cik}%" for cik in batch)),
-            ).fetchall()
-            for row in candidates:
-                for event in filing_events(dict(row)):
-                    if any(person["id"] in all_people for person in event["people"]):
-                        all_events[event["id"]] = event
-        price_symbols = sorted({event["ticker"] for event in all_events.values()})
         prices = _saved_prices(database, price_symbols, at=at)
     events_by_person: dict[str, list[dict]] = defaultdict(list)
     for event in all_events.values():
