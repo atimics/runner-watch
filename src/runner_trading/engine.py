@@ -70,6 +70,10 @@ class Trader:
             self.outcomes()
         except (ProviderError, ValueError, LookupError) as exc:
             errors.append(str(exc))
+        except Exception:
+            # The public heartbeat must not report success or expose private details.
+            errors.insert(0, "Trading cycle interrupted")
+            raise
         finally:
             try:
                 at = self.clock()
@@ -257,6 +261,10 @@ class Trader:
             for signal in created:
                 if signal["mint"] in enriched:
                     signal["row"] = enriched[signal["mint"]]
+        # Give actionable setups the first quotes. Keep observation order within
+        # each group and recheck evidence at decision time after provider waits.
+        at = self.clock()
+        created.sort(key=lambda s: bool(entry_reasons(s["row"], self.policy, at)))
         quoted = 0
         for signal in created:
             expired = not (
@@ -323,6 +331,8 @@ class Trader:
             if recover_only or age(order["ready_at"], self.clock()) < 0:
                 continue
             if order["side"] == "buy":
+                # Earlier fills in this batch can breach a loss limit after marking.
+                self.risk_limits()
                 row = board.get(order["mint"], {})
                 if row and self.evidence_cache:
                     row = self.evidence_cache(row, at=self.clock())
@@ -359,16 +369,18 @@ class Trader:
                         if self.mode == "paper"
                         else reverse.minimum_raw
                     )
-                    net = returned - gas - self.provider.gas_cost(reverse.fee_lamports)
+                    exit_gas = self.provider.gas_cost(reverse.fee_lamports)
+                    net = returned - gas - exit_gas
                     if net * 10_000 < quote.input_raw * (
                         10_000 - self.policy.max_round_trip_loss_bps
                     ):
                         raise QuoteRejected("The size-specific return quote exceeds the cost limit")
-                quote.require_fresh(self.policy, self.clock())
-                if buying and not (
-                    0 <= age(observed, self.clock()) <= self.policy.entry_timeout_seconds
-                ):
-                    raise QuoteRejected("Entry time window ended")
+                at = self.clock()
+                quote.require_fresh(self.policy, at)
+                if buying:
+                    reverse.require_fresh(self.policy, at)
+                    if not 0 <= age(observed, at) <= self.policy.entry_timeout_seconds:
+                        raise QuoteRejected("Entry time window ended")
                 if self.live:
                     self.live.prepare(self.identifier, self.token, order, quote, self.clock())
                     # Submission follows the durable commit in the same cycle.
@@ -404,12 +416,11 @@ class Trader:
                         at=self.clock(),
                     )
                     if buying:
-                        reverse.require_fresh(self.policy, self.clock())
                         ledger.save_mark(
                             self.identifier,
                             self.token,
                             order["id"],
-                            max(0, returned - self.provider.gas_cost(reverse.fee_lamports)),
+                            max(0, returned - exit_gas),
                             reverse.receipt(),
                             self.clock(),
                         )
