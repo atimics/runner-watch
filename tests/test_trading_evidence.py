@@ -1,5 +1,6 @@
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 
 import pytest
 
@@ -115,6 +116,57 @@ def test_real_finalized_parser_to_entry_and_cached_revalidation():
         assert (
             database.execute("SELECT COUNT(*) FROM memecoin_chain_transactions").fetchone()[0] == 3
         )
+
+
+def v2_transaction(index, name):
+    entry = transaction(index)
+    ix = entry["transaction"]["message"]["instructions"][0]
+    ix["accounts"].extend([POOL] * 12 + [helius.PUMP_SWAP])
+    prefix = sha256(f"global:{name}".encode()).digest()[:8]
+    ix["data"] = helius._encode(prefix + (1_000_000).to_bytes(8, "little") * 2)
+    if name == "sell_v2":
+        meta = entry["meta"]
+        meta["preTokenBalances"], meta["postTokenBalances"] = (
+            meta["postTokenBalances"],
+            meta["preTokenBalances"],
+        )
+    return entry
+
+
+def test_pumpswap_v2_direct_and_routed_swaps_reach_cached_entry_check():
+    entries = [
+        v2_transaction(1, "buy_v2"),
+        v2_transaction(2, "buy_exact_quote_in_v2"),
+        v2_transaction(3, "sell_v2"),
+    ]
+    routed = entries[-1]
+    message = routed["transaction"]["message"]
+    routed["meta"]["innerInstructions"] = [{"index": 0, "instructions": message["instructions"]}]
+    message["instructions"] = [{"programId": WALLET}]
+    result = evidence.enrich_candidates(
+        [candidate()], at=AT, policy=Policy(), rpc=lambda _: page(entries)
+    )[0]
+    assert result["memecoin_assessment"]["sentiment"]["observed_swaps"] == 3
+    assert entry_reasons(result, Policy(), AT) == []
+    cached = evidence.apply_cached_evidence(candidate(), at=AT)
+    assert entry_reasons(cached, Policy(), AT) == []
+
+
+def test_pumpswap_v2_malformed_receipts_and_wrong_balance_direction_do_not_count():
+    entries = [v2_transaction(i, "buy_v2") for i in range(1, 6)]
+    short, missing, wrong, _, other = [
+        entry["transaction"]["message"]["instructions"][0] for entry in entries
+    ]
+    short["data"] = helius._encode(helius._decode(short["data"])[:-1])
+    missing["accounts"].pop(5)
+    wrong["accounts"][-1] = WALLET
+    entries[3]["meta"] = v2_transaction(6, "sell_v2")["meta"]
+    other["programId"] = evidence.PROGRAMS["pump"]
+    result = evidence.enrich_candidates(
+        [candidate()], at=AT, policy=Policy(), rpc=lambda _: page(entries)
+    )[0]
+    assert result["memecoin_assessment"]["sentiment"]["observed_swaps"] == 0
+    assert entry_reasons(result, Policy(), AT)
 
 
 def test_wrong_mint_pool_old_future_and_duplicate_transactions_do_not_count():
