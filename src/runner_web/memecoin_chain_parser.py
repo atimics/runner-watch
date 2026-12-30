@@ -23,6 +23,11 @@ INITIALIZE_PERMISSION = bytes([63, 55, 254, 65, 49, 178, 89, 121])
 BUY = bytes([102, 6, 61, 18, 1, 218, 235, 234])
 BUY_QUOTE = bytes([198, 46, 21, 82, 180, 217, 232, 112])
 SELL = bytes([51, 230, 133, 164, 1, 127, 131, 173])
+# PumpSwap IDL (pump_amm.json). V2 keeps the pool, user and base mint indices.
+BUY_V2 = bytes([184, 23, 238, 97, 103, 197, 211, 61])
+BUY_QUOTE_V2 = bytes([194, 171, 28, 70, 104, 77, 91, 47])
+SELL_V2 = bytes([93, 246, 130, 60, 231, 233, 64, 178])
+PUMP_SWAP_V2 = (BUY_V2, BUY_QUOTE_V2, SELL_V2)
 # Pump shares Anchor's buy and sell discriminators with PumpSwap.
 PUMP_BUY_EXACT_SOL_IN = bytes([56, 252, 116, 8, 158, 223, 205, 95])
 WITHDRAW = bytes([183, 18, 70, 156, 148, 109, 161, 34])
@@ -303,14 +308,24 @@ def parse_events(entry: dict[str, Any]) -> list[dict[str, Any]]:
                             "token_1": token1,
                         }
                     )
-                elif program == PUMP_SWAP and discriminator in (BUY, BUY_QUOTE, SELL):
+                elif program == PUMP_SWAP and discriminator in (
+                    BUY,
+                    BUY_QUOTE,
+                    SELL,
+                    *PUMP_SWAP_V2,
+                ):
+                    # V2 takes two u64 arguments and a fixed account list.
+                    if discriminator in PUMP_SWAP_V2 and (
+                        len(data) != 24 or len(accounts) != 17 or accounts[16] != PUMP_SWAP
+                    ):
+                        continue
                     fields.append(
                         {
                             "kind": "swap",
                             "pool_address": _address(accounts[0]),
                             "wallet": _address(accounts[1]),
                             "token_address": _address(accounts[3]),
-                            "direction": "sell" if discriminator == SELL else "buy",
+                            "direction": "sell" if discriminator in (SELL, SELL_V2) else "buy",
                         }
                     )
                 elif program == RAYDIUM and discriminator in (SWAP_IN, SWAP_OUT):
