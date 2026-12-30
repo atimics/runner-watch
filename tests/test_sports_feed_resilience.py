@@ -92,6 +92,8 @@ def test_failed_check_never_refreshes_saved_slate_or_marks_a_season_break(monkey
         assert sports.sports_slate("nba")["source_health"] == "stale"
         record("nba", "error", checked)
         record("nhl", "success", now)
+        assert sports.sports_slate("all")["source_health"] == "error"
+        assert sports.sports_slate("nhl")["source_health"] == "ok"
         slate = sports.sports_slate("nba")
         assert slate["updated_at"] == saved.isoformat()
         assert slate["source_checked_at"] == checked.isoformat()

@@ -8064,6 +8064,7 @@ def _simple_board(
     requested: str = "",
     stock_lookup: dict[str, Any] | None = None,
     shared_stock_directory: bool = False,
+    scoreboard_delayed: bool = False,
 ) -> HTMLResponse:
     from runner_web.market_screens import listing
     from runner_web.quotes import normalize_ticker
@@ -8081,6 +8082,8 @@ def _simple_board(
     screen["requested"] = requested
     screen["stock_lookup"] = stock_lookup
     screen["shared_stock_directory"] = shared_stock_directory
+    if scoreboard_delayed:
+        screen["session_note"] = "Scoreboard updates are delayed. Saved scores may be out of date."
     if shared_stock_directory:
         screen["ranking_status"] = ""
         screen["session_note"] = ""
@@ -8280,6 +8283,8 @@ def sports_board_response(
         view,
         request.query_params.get("q", ""),
         stories=stories_by_subject("sports", event_ids),
+        scoreboard_delayed=selected_league != "golf"
+        and slate.get("source_health") in {"stale", "invalid", "error", "missing"},
     )
 
 

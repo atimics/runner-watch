@@ -3227,9 +3227,14 @@ def sports_slate(league: str = "all", limit: int = 80) -> dict[str, Any]:
             """,
             (SOURCE, FEED, locator, SOURCE, FEED, locator),
         ).fetchone()
-    from runner_web.data_health import sports_health
+        from runner_web.data_health import scoreboard_health, sports_health
 
-    source = dict(last_run) if last_run else {}
+        source = dict(last_run) if last_run else {}
+        health = (
+            sports_health(source, current)
+            if league in LEAGUES
+            else scoreboard_health(database, source, current)
+        )
     return {
         "events": events,
         "leagues": [{"key": key, "name": value["name"]} for key, value in LEAGUES.items()],
@@ -3238,7 +3243,7 @@ def sports_slate(league: str = "all", limit: int = 80) -> dict[str, Any]:
         "source_checked_at": source.get("finished_at"),
         "source_status": source.get("status", "waiting"),
         "source_error": source.get("error") or "",
-        "source_health": sports_health(source, current)["status"],
+        "source_health": health["status"],
         "model": MODEL_VERSION,
     }
 

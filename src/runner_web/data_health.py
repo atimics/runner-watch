@@ -160,6 +160,29 @@ def sports_health(run: dict[str, Any] | None, at: datetime) -> dict[str, Any]:
     }
 
 
+def scoreboard_health(database: Any, latest: dict[str, Any], at: datetime) -> dict[str, Any]:
+    """One successful league must not clear a different league's failed refresh."""
+    from runner_web.sports import FEED, LEAGUES, SOURCE
+
+    result = sports_health(latest, at)
+    if result["status"] != "ok":
+        return result
+    # Each refresh walks all four leagues. Look up each latest attempt via the
+    # ingestion time index. Older installations can have unscoped locators.
+    for league in LEAGUES:
+        row = database.execute(
+            "SELECT status,finished_at FROM ingestion_runs "
+            "WHERE source=? AND feed=? AND locator LIKE ? "
+            "ORDER BY finished_at DESC LIMIT 1",
+            (SOURCE, FEED, f"%/{league}/scoreboard?%"),
+        ).fetchone()
+        if row:
+            health = sports_health(dict(row), at)
+            if health["status"] != "ok":
+                return {**health, "league": league}
+    return result
+
+
 def data_health(product: str, *, at: datetime | None = None) -> dict[str, Any]:
     checked_at = at or datetime.now(UTC)
     checked_at = checked_at.replace(tzinfo=UTC) if checked_at.tzinfo is None else checked_at
@@ -173,7 +196,7 @@ def data_health(product: str, *, at: datetime | None = None) -> dict[str, Any]:
                     ORDER BY finished_at DESC LIMIT 1
                     """
                 ).fetchone()
-                feed = sports_health(dict(row) if row else None, checked_at)
+                feed = scoreboard_health(database, dict(row) if row else {}, checked_at)
             else:
                 rows = database.execute(
                     """

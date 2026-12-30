@@ -63,20 +63,27 @@ def _candidate_accessions(database: Any, ciks: list[str], known_at: str) -> list
     """
     if database.backend == "postgres":
         wanted = "SELECT json_array_elements_text(?::json)"
+        # Legacy evidence is text. Casting every row to JSON would let a single
+        # malformed filing outside the cluster abort the entire lookup.
         evidence = """
             EXISTS (
-                SELECT 1 FROM jsonb_path_query(
-                    NULLIF(evidence_json, '')::jsonb, '$.*[*].cik'
-                ) AS reporter(cik)
-                WHERE ltrim(reporter.cik #>> '{}', '0') IN (SELECT cik FROM wanted)
+                SELECT 1 FROM regexp_matches(
+                    evidence_json,
+                    '"cik"[[:space:]]*:[[:space:]]*("[0-9]+"|[0-9]+)[[:space:]]*[,}]', 'g'
+                ) AS reporter(parts)
+                WHERE ltrim(trim(both '"' from reporter.parts[1]), '0') IN (SELECT cik FROM wanted)
             )
         """
     else:
         wanted = "SELECT value FROM json_each(?)"
         evidence = " OR ".join(
             f"""EXISTS (
-                SELECT 1 FROM json_each(NULLIF(evidence_json, ''), '$.{field}') AS reporter
-                WHERE ltrim(json_extract(reporter.value, '$.cik'), '0') IN (SELECT cik FROM wanted)
+                SELECT 1 FROM json_each(
+                    CASE WHEN json_valid(evidence_json) THEN evidence_json END, '$.{field}'
+                ) AS reporter
+                WHERE CASE WHEN reporter.type = 'object'
+                    THEN ltrim(json_extract(reporter.value, '$.cik'), '0') END
+                    IN (SELECT cik FROM wanted)
             )"""
             for field in ("owners", "positions")
         )
@@ -109,7 +116,7 @@ def cluster_worth(ticker: str) -> dict:
     """Stock -> exact reporting identities -> all of those identities' saved stocks.
 
     Read the full saved filing set, independently of map or event pagination.
-    Candidate matching is batched; parsed identities decide membership.
+    Parsed identities decide membership after the candidate lookup.
     """
     return cluster_worths([ticker])[ticker]
 
@@ -138,7 +145,12 @@ def cluster_worths(tickers: list[str], *, at: datetime | None = None) -> dict[st
             candidates = _candidate_accessions(database, ciks, known_at)
         remaining = [key for key in candidates if key not in roots]
         for row in _filings("accession", remaining, known_at):
-            for event in filing_events(row):
+            try:
+                events = filing_events(row)
+            except json.JSONDecodeError:
+                # A text match from a truncated document is not a verified identity.
+                continue
+            for event in events:
                 if any(person["id"] in all_people for person in event["people"]):
                     all_events[event["id"]] = event
 

@@ -173,3 +173,14 @@ def test_search_fields_stay_out_of_public_models():
     for item in [listed["rows"][0], opened["item"]]:
         assert "search_text" not in item
         assert "PRIVATE-SENTINEL" not in str(item)
+
+
+@pytest.mark.parametrize("health", ["ok", "error", "stale"])
+def test_delayed_scoreboard_keeps_games_and_warns_readers(board_context, monkeypatch, health):
+    slate = {"events": [game()], "source_health": health, "source_error": "private provider error"}
+    monkeypatch.setattr(main, "_public_screen_data", lambda *args: slate)
+    response = main.sports_board_response(request(""), None, "list", league="nba")
+    html = BeautifulSoup(response.body, "html.parser")
+    assert len(html.select("a.ticker")) == 1
+    assert ("Saved scores may be out of date." in html.get_text()) == (health != "ok")
+    assert "private provider error" not in html.get_text()

@@ -37,6 +37,8 @@ def _seed(db):
             ("stake", "STAKE", None, '{"positions":[{"cik":201}]}'),
             ("substring", "NO", 1101, '{"owners":[{"cik":1101}]}'),
             ("price", "NO", None, '{"positions":[{"shares":101}]}'),
+            ("truncated", "NO", None, '{"owners":[{"cik":999},'),
+            ("invalid", "NO", None, "unavailable"),
         ],
     )
     db.execute(
@@ -71,6 +73,7 @@ def test_postgres_binds_one_reporter_set():
     sql, params = db.execute.call_args.args
     translated = postgres_statement(sql)
     assert " LIKE " not in translated
+    assert "regexp_matches(" in translated
     assert translated.count("%s") == len(params)
     assert json.loads(params[0]) == ciks
 
@@ -111,7 +114,11 @@ def test_filing_parsing_releases_checkout(monkeypatch):
     with closing(sqlite3.connect(":memory:")) as raw:
         db = DatabaseConnection(raw, "sqlite")
         _seed(db)
-
+        db.execute(
+            "INSERT INTO sec_filings (accession,ticker,actor_cik,evidence_json) "
+            "VALUES ('bad','BROKEN',101,'invalid')"
+        )
         result = cluster.cluster_worths(["ROOT"], at=datetime(2026, 2, 1, tzinfo=UTC))
-    assert parsed == ["legacy", "joint"]
+    assert parsed[0] == "legacy"
+    assert sorted(parsed[1:]) == ["bad", "joint"]
     assert {stock["ticker"] for stock in result["ROOT"]["stocks"]} == {"ROOT", "JOINT"}
