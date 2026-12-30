@@ -6,6 +6,7 @@ import math
 import secrets
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from collections import defaultdict
@@ -759,7 +760,9 @@ def _fetch_league_range(
     ESPN stopped accepting a multi-day ``dates=YYYYMMDD-YYYYMMDD`` range for the
     team leagues and answers HTTP 400 for it, so a window is walked a day at a
     time. The span is recorded as a single fetch: ``partial`` when some days
-    fail but others land, an error only when every day fails.
+    fail but others land. An access denial stops the window immediately. Never
+    advance the history cursor past a denied day or probe the extended NBA
+    schedule after a denied, empty preview.
     """
 
     if league not in LEAGUES:
@@ -769,22 +772,38 @@ def _fetch_league_range(
     days = [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
     events: dict[str, dict[str, Any]] = {}
     errors: dict[str, str] = {}
+    denied = False
+    attempted = 0
     for day in days:
-        request = urllib.request.Request(_scoreboard_url(league, day))
+        attempted += 1
+        request = urllib.request.Request(
+            _scoreboard_url(league, day), headers={"Accept": "application/json"}
+        )
         try:
             with urllib.request.urlopen(request, timeout=20) as response:
                 payload = json.loads(response.read())
         except Exception as exc:
             errors[day.isoformat()] = str(exc)[:200]
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+                if exc.code in {401, 403, 429}:
+                    denied = True
+                    break
             continue
         for raw in payload.get("events", []):
             normalized = normalize_event(league, raw)
             if normalized is not None:
                 events[normalized["external_id"]] = normalized
     ordered = list(events.values())
-    metadata = {"league": league, "days": len(days), "day_errors": errors}
-    if errors and len(errors) == len(days):
-        error = "; ".join(sorted(errors.values()))[:1000]
+    metadata = {
+        "league": league,
+        "days": len(days),
+        "attempted_days": attempted,
+        "skipped_days": len(days) - attempted,
+        "day_errors": errors,
+    }
+    if (errors and len(errors) == attempted) or (denied and (not ordered or feed == HISTORY_FEED)):
+        error = "; ".join(sorted(set(errors.values())))[:1000]
         record_source_fetch(
             SourceFetch.failure(
                 source=SOURCE,
@@ -3192,20 +3211,39 @@ def sports_slate(league: str = "all", limit: int = 80) -> dict[str, Any]:
             tuple(parameters),
         ).fetchall()
         events = _event_rows(database, rows)
+        # A failed check says nothing about when saved scores were last updated.
+        # Scope both timestamps to this league so an NHL success cannot mask an NBA denial.
+        locator = f"%/{league}/scoreboard?%" if league in LEAGUES else "%"
         last_run = database.execute(
             """
-            SELECT status,finished_at,error FROM ingestion_runs
-            WHERE source=? AND feed=? ORDER BY finished_at DESC LIMIT 1
+            SELECT status,finished_at,error,
+                   (SELECT finished_at FROM ingestion_runs
+                    WHERE source=? AND feed=? AND locator LIKE ?
+                      AND status IN ('success','partial')
+                    ORDER BY finished_at DESC LIMIT 1) AS updated_at
+            FROM ingestion_runs
+            WHERE source=? AND feed=? AND locator LIKE ?
+            ORDER BY finished_at DESC LIMIT 1
             """,
-            (SOURCE, FEED),
+            (SOURCE, FEED, locator, SOURCE, FEED, locator),
         ).fetchone()
+        from runner_web.data_health import scoreboard_health, sports_health
+
+        source = dict(last_run) if last_run else {}
+        health = (
+            sports_health(source, current)
+            if league in LEAGUES
+            else scoreboard_health(database, source, current)
+        )
     return {
         "events": events,
         "leagues": [{"key": key, "name": value["name"]} for key, value in LEAGUES.items()],
         "league": league,
-        "updated_at": str(last_run["finished_at"]) if last_run else None,
-        "source_status": str(last_run["status"]) if last_run else "waiting",
-        "source_error": str(last_run["error"] or "") if last_run else "",
+        "updated_at": source.get("updated_at"),
+        "source_checked_at": source.get("finished_at"),
+        "source_status": source.get("status", "waiting"),
+        "source_error": source.get("error") or "",
+        "source_health": health["status"],
         "model": MODEL_VERSION,
     }
 
@@ -3274,7 +3312,14 @@ def sports_pulse(league: str = "all", view: str = "signals", limit: int = 30) ->
         ),
         None,
     )
-    if league == "nba" and not signals and not has_nearby_event and next_event:
+    if not signals and payload.get("source_health") in {"error", "stale", "invalid"}:
+        empty_state = {
+            "kind": "source-unavailable",
+            "title": "Scoreboard updates are unavailable.",
+            "detail": "Saved games may be out of date. Check back after the next refresh.",
+            "status_label": "Feed unavailable",
+        }
+    elif league == "nba" and not signals and not has_nearby_event and next_event:
         empty_state = {
             "kind": "season-break",
             "title": "NBA is between seasons.",

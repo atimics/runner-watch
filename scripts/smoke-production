@@ -13,6 +13,7 @@ check_endpoint() {
             "${origin}${endpoint}" >/dev/null; then
             return 0
         fi
+        echo "Failed attempt $attempt/$attempts: ${origin}${endpoint}" >&2
         attempt=$((attempt + 1))
         if [ "$attempt" -le "$attempts" ]; then
             sleep "$delay_seconds"

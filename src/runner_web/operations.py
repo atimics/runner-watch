@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 from datetime import UTC, date, datetime
@@ -226,11 +227,15 @@ def readiness_status(*, checked_at: datetime | None = None) -> dict[str, Any]:
     checked_at = checked_at or datetime.now(UTC)
     expected_schema_version = MIGRATIONS[-1].version if MIGRATIONS else 0
     try:
-        with connection() as database:
-            database.execute("SELECT 1").fetchone()
+        # Fly stops waiting after 3s. Test the real request pool, but do not
+        # leave probes queued for 30s when every connection is busy.
+        with connection(pool_timeout=1.0) as database:
+            if database.backend == "postgres":
+                database.execute("SET LOCAL statement_timeout = '1s'")
             row = database.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
             schema_version = int(row[0] or 0)
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning("readiness_failure error=%s", type(exc).__name__)
         return {
             "status": "unavailable",
             "checked_at": checked_at.isoformat(),

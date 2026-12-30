@@ -139,13 +139,13 @@ def _seed_source_registry(db: DatabaseConnection) -> None:
 
 
 @contextmanager
-def connection() -> Iterator[DatabaseConnection]:
+def connection(*, pool_timeout: float | None = None) -> Iterator[DatabaseConnection]:
     if REQUIRE_DATABASE_URL and not DATABASE_URL:
         raise RuntimeError("DATABASE_URL is required in this deployment")
     database_url = (
         database_url_with_required_tls(DATABASE_URL) if REQUIRE_DATABASE_TLS else DATABASE_URL
     )
-    with open_database(database_url, DATABASE_PATH) as db:
+    with open_database(database_url, DATABASE_PATH, pool_timeout=pool_timeout) as db:
         yield db
 
 
