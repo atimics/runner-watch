@@ -1107,7 +1107,7 @@ def test_payload_cache_cold_build_evicts_oldest(payload_cache: SimpleNamespace) 
     assert state.writes == [(state.shared_key, state.payload, int(state.ttl))]
 
 
-def test_payload_cache_wait_timeout_allows_build(
+def test_payload_cache_wait_timeout_preserves_owner(
     payload_cache: SimpleNamespace, monkeypatch: MonkeyPatch
 ) -> None:
     state = payload_cache
@@ -1119,8 +1119,12 @@ def test_payload_cache_wait_timeout_allows_build(
         return False
 
     monkeypatch.setattr(state.condition, "wait_for", timed_out)
-    assert state.fetch() is state.payload
-    assert state.refreshing == set()
+    with pytest.raises(web_main.HTTPException) as caught:
+        state.fetch()
+    assert caught.value.status_code == 503
+    assert caught.value.headers == {"Retry-After": "5"}
+    assert state.refreshing == {state.local_key}
+    assert state.writes == []
 
 
 def test_chart_payload_empty_request_skips_caches(monkeypatch: MonkeyPatch) -> None:

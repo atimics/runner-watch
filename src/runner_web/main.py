@@ -17,6 +17,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from datetime import date as calendar_date
 from datetime import time as clock_time
@@ -698,6 +699,12 @@ CHART_PAYLOAD_CONDITION = threading.Condition(CHART_PAYLOAD_LOCK)
 CHART_PAYLOAD_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 CHART_PAYLOAD_REFRESHING: set[str] = set()
 CACHE_BUILD_WAIT_SECONDS = max(1.0, float(os.getenv("CACHE_BUILD_WAIT_SECONDS", "30")))
+# Local grace after expiry, never extended by a failed refresh. Track stale reads
+# across the request's thread-pool calls without mutating the cached payload.
+CACHE_STALE_GRACE_SECONDS = 60
+_STALE_CACHE_EXPIRIES: ContextVar[list[float] | None] = ContextVar(
+    "stale_cache_expiries", default=None
+)
 SCAN_SNAPSHOT_RETENTION_DAYS = max(
     BASE_RATES.lookback_days + 7,
     int(os.getenv("SCAN_SNAPSHOT_RETENTION_DAYS", "150")),
@@ -799,12 +806,25 @@ def _build_cached_payload(
     ttl_seconds: float,
     max_entries: int | None = None,
 ) -> dict[str, Any]:
-    payload = builder()
+    stale: list[float] = []
+    token = _STALE_CACHE_EXPIRIES.set(stale)
+    try:
+        payload = builder()
+    finally:
+        _STALE_CACHE_EXPIRIES.reset(token)
+    if stale:
+        # A nested read (e.g. stock-list reading pulse) must not renew stale
+        # data for another full TTL in either the local or the shared cache.
+        parent = _STALE_CACHE_EXPIRIES.get()
+        if parent is not None:
+            parent.extend(stale)
+        return payload
     with condition:
         if max_entries is not None and len(cache) >= max_entries and local_key not in cache:
             oldest_key = min(cache, key=lambda key: cache[key][0])
             cache.pop(oldest_key, None)
         cache[local_key] = (time.monotonic() + ttl_seconds, payload)
+        condition.notify_all()
     shared_cache_set(shared_key, payload, int(ttl_seconds))
     return payload
 
@@ -872,59 +892,71 @@ def _cached_payload(
             if metric_scope is not None:
                 record_cache(metric_scope, "hit")
             return cached[1]
-    if cached:
-        if metric_scope is not None:
-            record_cache(metric_scope, "stale")
 
-    # A shared copy refreshed by the worker (or another instance) is cheaper
-    # than rebuilding locally, and lets a web process stay off the rebuild path.
+    # A worker may have published a fresh copy since our local entry expired.
     shared = shared_cache_get(shared_key)
-    if isinstance(shared, dict):
-        if metric_scope is not None:
-            record_cache(metric_scope, "shared")
-        with condition:
-            cache[local_key] = (time.monotonic() + ttl_seconds, shared)
-        return shared
-
-    if cached and allow_refresh:
-        with condition:
-            if local_key not in refreshing:
-                refreshing.add(local_key)
-                threading.Thread(
-                    target=refresh_target,
-                    args=refresh_args,
-                    daemon=True,
-                    name=refresh_name,
-                ).start()
-            cached = cache.get(local_key)
-        if cached:
-            return cached[1]
-    if cached and not allow_refresh:
-        with condition:
-            cache.pop(local_key, None)
-
     with condition:
+        # The lock was released for shared I/O. Prefer a local build completed
+        # in the meantime, and never resurrect an invalidated stale entry.
         cached = cache.get(local_key)
-        if cached:
+        current = time.monotonic()
+        if cached and current < cached[0]:
             return cached[1]
+        if isinstance(shared, dict):
+            if metric_scope is not None:
+                record_cache(metric_scope, "shared")
+            cache[local_key] = (current + ttl_seconds, shared)
+            condition.notify_all()
+            return shared
+
+        if cached and current < cached[0] + CACHE_STALE_GRACE_SECONDS:
+            if allow_refresh and local_key not in refreshing:
+                refreshing.add(local_key)
+                try:
+                    threading.Thread(
+                        target=refresh_target,
+                        args=refresh_args,
+                        daemon=True,
+                        name=refresh_name,
+                    ).start()
+                except BaseException:
+                    refreshing.discard(local_key)
+                    condition.notify_all()
+                    raise
+            if metric_scope is not None:
+                record_cache(metric_scope, "stale")
+            stale = _STALE_CACHE_EXPIRIES.get()
+            if stale is not None:
+                stale.append(cached[0])
+            return cached[1]
+
         if local_key in refreshing:
             if metric_scope is not None:
                 record_cache(metric_scope, "wait")
-            condition.wait_for(
-                lambda: local_key in cache or local_key not in refreshing,
-                timeout=CACHE_BUILD_WAIT_SECONDS,
-            )
+
+            def ready() -> bool:
+                entry = cache.get(local_key)
+                return local_key not in refreshing or (
+                    entry is not None and time.monotonic() < entry[0]
+                )
+
+            condition.wait_for(ready, timeout=CACHE_BUILD_WAIT_SECONDS)
             cached = cache.get(local_key)
-            if cached:
+            if cached and time.monotonic() < cached[0]:
                 if metric_scope is not None:
                     record_cache(metric_scope, "hit")
                 return cached[1]
+            if local_key in refreshing:
+                # Only the owner can release the key. Let a later request retry.
+                raise HTTPException(
+                    503, "Data is still refreshing. Retry shortly.", headers={"Retry-After": "5"}
+                )
         refreshing.add(local_key)
 
     started = time.perf_counter()
-    if metric_scope is not None:
-        record_cache(metric_scope, "miss")
     try:
+        if metric_scope is not None:
+            record_cache(metric_scope, "miss")
         payload = _build_cached_payload(
             local_key,
             shared_key,
@@ -3336,7 +3368,18 @@ async def security_headers(request: Request, call_next: Any) -> Response:
     ):
         response = JSONResponse({"detail": "Not found"}, status_code=404)
     else:
-        response = await call_next(request)
+        stale: list[float] = []
+        token = _STALE_CACHE_EXPIRIES.set(stale)
+        try:
+            response = await call_next(request)
+        finally:
+            _STALE_CACHE_EXPIRIES.reset(token)
+        if stale:
+            response.headers["X-RATi-Cache"] = "stale"
+            response.headers["X-RATi-Cache-Expired-Seconds"] = str(
+                math.ceil(time.monotonic() - min(stale))
+            )
+            response.headers["Cache-Control"] = "private, no-store"
         if (
             request.method == "GET"
             and response.status_code < 400
@@ -9870,6 +9913,10 @@ def _warm_public_screens_once() -> None:
     shared_ttl = max(300.0, PUBLIC_SCREEN_CACHE_TTL_SECONDS)
     for scope, identity, builder, ttl in _public_screen_refreshers():
         local_key, shared_key = _public_screen_cache_keys(scope, identity)
+        with PUBLIC_SCREEN_DATA_CONDITION:
+            if local_key in PUBLIC_SCREEN_DATA_REFRESHING:
+                continue
+            PUBLIC_SCREEN_DATA_REFRESHING.add(local_key)
         try:
             _refresh_public_screen_data(local_key, shared_key, builder, max(ttl, shared_ttl))
         except Exception:
