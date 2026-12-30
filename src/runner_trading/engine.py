@@ -7,7 +7,12 @@ from typing import Any
 from runner_trading import ledger
 from runner_trading.config import USDC, Policy, age, stamp
 from runner_trading.providers import Jupiter, ProviderError, QuoteRejected
-from runner_trading.strategy import entry_reasons, exit_reason, non_swap_entry_reasons
+from runner_trading.strategy import (
+    entry_reasons,
+    exit_reason,
+    non_swap_entry_reasons,
+    swap_evidence_reason,
+)
 from runner_web.db import connection
 
 
@@ -53,6 +58,8 @@ class Trader:
         self.token = token
         errors = self.issues = []
         try:
+            if self.mode == "paper":
+                ledger.restore_paper_fees(self.identifier, token, self.policy, self.clock())
             board = self.source()
             by_mint = {r["token_address"]: r for r in board if r.get("token_address")}
             # A pending signature always gets a chain check before a new order.
@@ -86,7 +93,15 @@ class Trader:
                 pending = ledger.rows("trading_orders", self.identifier, active=True)
                 uncertain = sum(o["status"] != "queued" for o in pending)
                 retrying = sum(o["attempts"] > 0 for o in pending)
+                balance = ledger.account(self.identifier)["sol_lamports"]
+                buys = sum(o["side"] == "buy" for o in pending)
+                committed = ledger.fee_budget(self.policy, len(positions), buys)
+                required = ledger.fee_budget(self.policy, len(positions), buys + 1)
+                if balance < committed or (not positions and not buys and balance < required):
+                    errors.append(ledger.FEE_BLOCKED)
                 health = {
+                    "next_entry_lamports": required,
+                    "fee_shortfall_lamports": max(0, required - balance),
                     "state": "degraded" if errors or unavailable or uncertain or retrying else "ok",
                     "errors": list(dict.fromkeys(errors))[:8],
                     "positions": len(positions),
@@ -238,6 +253,7 @@ class Trader:
                 "mint": s["mint"],
                 "observed_at": s["observed_at"],
                 "row": current.get(s["mint"], {}),
+                "prior_evidence": s["evidence_json"],
             }
             for s in waiting
         ]
@@ -270,14 +286,24 @@ class Trader:
             expired = not (
                 0 <= age(signal["observed_at"], self.clock()) <= self.policy.entry_timeout_seconds
             )
+            # Keep the last attempted pool read when a deferred decision times out.
+            if expired and not signal["row"].get("_trading_evidence_deferred"):
+                previous = json.loads(signal["prior_evidence"])
+                if previous.get("_trading_evidence_deferred"):
+                    signal["row"] = previous
             deferred = signal["row"].get("_trading_evidence_deferred") and not expired
+            reason = "Evidence checked"
+            if deferred:
+                reason = swap_evidence_reason(signal["row"], self.policy, self.clock()) or (
+                    "Waiting for this pool's swap evidence"
+                )
             with ledger.locked(self.identifier, self.token, self.clock()) as db:
                 db.execute(
                     "UPDATE trading_signals SET evidence_json=?,reason=? "
                     "WHERE id=? AND state='observed'",
                     (
                         ledger.encode(signal["row"]),
-                        "Waiting for this pool's swap evidence" if deferred else "Evidence checked",
+                        reason,
                         signal["id"],
                     ),
                 )
@@ -305,10 +331,14 @@ class Trader:
                     reasons.append(str(exc))
                     if not isinstance(exc, QuoteRejected):
                         self.issues.append(str(exc))
-            if not reasons and ledger.reserve_buy(
-                self.identifier, self.token, signal, self.policy, self.clock()
-            ):
-                continue
+            if not reasons:
+                try:
+                    if ledger.reserve_buy(
+                        self.identifier, self.token, signal, self.policy, self.clock()
+                    ):
+                        continue
+                except ledger.InsufficientFees as exc:
+                    reasons.append(str(exc))
             with ledger.locked(self.identifier, self.token, self.clock()) as db:
                 db.execute(
                     "UPDATE trading_signals SET state='skipped',reason=? WHERE id=?",
@@ -339,6 +369,9 @@ class Trader:
                 reasons = entry_reasons(row, self.policy, self.clock())
                 reasons += self.entry_health()
                 with connection() as db:
+                    balance, committed = ledger.account_fees(db, self.identifier, self.policy)
+                    if balance < committed:
+                        reasons.append(ledger.FEE_BLOCKED)
                     signal = db.execute(
                         "SELECT observed_at FROM trading_signals WHERE id=?", (order["signal_id"],)
                     ).fetchone()
@@ -361,6 +394,11 @@ class Trader:
                 output = (
                     self.provider.paper_output(quote) if self.mode == "paper" else quote.minimum_raw
                 )
+                if (
+                    not buying
+                    and quote.fee_lamports > ledger.account(self.identifier)["sol_lamports"]
+                ):
+                    raise ProviderError("Insufficient SOL for this exit")
                 gas = self.provider.gas_cost(quote.fee_lamports)
                 if buying:
                     reverse = self.provider.quote(order["mint"], USDC, output)

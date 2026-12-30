@@ -22,7 +22,7 @@ from solders.pubkey import Pubkey
 from solders.transaction import VersionedTransaction
 
 from runner_trading import ledger
-from runner_trading.config import USDC, Policy, stamp
+from runner_trading.config import USDC, Policy, age, stamp
 from runner_trading.providers import Jupiter, ProviderError, Quote, SolanaRPC, positive_int
 from runner_web.solana_keys import ASSOCIATED_TOKEN_PROGRAM, TOKEN_PROGRAM, token_account
 
@@ -291,7 +291,11 @@ class Live:
                 "WHERE id=? AND status='queued'",
                 (
                     ledger.encode(
-                        {**quote.receipt(), "sol_price_usdc": self.provider.sol_price_usdc()}
+                        {
+                            **quote.receipt(),
+                            "expires_at": quote.raw.get("expireAt"),
+                            "sol_price_usdc": self.provider.sol_price_usdc(),
+                        }
                     ),
                     str(signed.signatures[0]),
                     base64.b64encode(bytes(signed)).decode(),
@@ -302,6 +306,16 @@ class Live:
             )
 
     def recover(self, identifier: str, token: str, order: dict, at: datetime) -> None:
+        # A finalized receipt under review outranks any later history miss.
+        # Consult durable state even if the caller retained a pre-review snapshot.
+        with ledger.locked(identifier, token, at) as db:
+            current = db.execute(
+                "SELECT result_json FROM trading_orders WHERE account_id=? AND id=? "
+                "AND signature=? AND status IN ('prepared','submitted','checking')",
+                (identifier, order["id"], order["signature"]),
+            ).fetchone()
+            if not current or json.loads(current["result_json"] or "{}").get("review_required"):
+                return
         # Observe finalized expiry before asking for absence. This closes the
         # race where an order lands while the expiry check is in flight.
         finalized_slot = self.rpc("getSlot", [{"commitment": "finalized"}])
@@ -337,18 +351,39 @@ class Live:
             return
         # Only the stored bytes are retried. A missing response leaves this same
         # signature pending. The reservation stays held throughout recovery.
-        with ledger.locked(identifier, token, at) as db:
+        quote = json.loads(order["quote_json"])
+        with ledger.locked(identifier, token, self.provider.clock()) as db:
+            now = max(at, self.provider.clock())
+            if order["side"] == "buy":
+                # Stop broadcasting ineligible entries. They may already have
+                # landed, so keep watching the signature until it resolves.
+                entry = db.execute(
+                    "SELECT a.paused,s.observed_at FROM trading_accounts a "
+                    "JOIN trading_signals s ON s.account_id=a.id WHERE a.id=? AND s.id=?",
+                    (identifier, order["signal_id"]),
+                ).fetchone()
+                quote_age = age(quote.get("observed_at"), now)
+                if (
+                    not entry
+                    or entry["paused"]
+                    or not 0 <= age(entry["observed_at"], now) <= self.policy.entry_timeout_seconds
+                    or not 0 <= quote_age <= self.policy.quote_max_age_seconds
+                    # Older receipts did not preserve the route expiry.
+                    or "expires_at" not in quote
+                    or (quote["expires_at"] and age(quote["expires_at"], now) >= 0)
+                ):
+                    return
             db.execute(
                 "UPDATE trading_orders SET status='checking',attempts=attempts+1,updated_at=? "
                 "WHERE id=?",
-                (stamp(at), order["id"]),
+                (stamp(now), order["id"]),
             )
         try:
             self.provider.request(
                 "execute",
                 {
                     "signedTransaction": order["signed_transaction"],
-                    "requestId": json.loads(order["quote_json"])["request_id"],
+                    "requestId": quote["request_id"],
                     "lastValidBlockHeight": str(order["last_valid_height"]),
                 },
             )

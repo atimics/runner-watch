@@ -15,7 +15,12 @@ from runner_trading.config import Policy, age, stamp
 from runner_trading.strategy import non_swap_entry_reasons
 from runner_web import memecoin_evidence as store
 from runner_web.helius_discovery import Rpc, _address, rpc_request
-from runner_web.memecoin_chain_parser import parse_events, valid_transactions
+from runner_web.memecoin_chain_parser import (
+    PROGRAMS,
+    instruction_rows,
+    parse_events,
+    valid_transactions,
+)
 from runner_web.memecoin_forensics import analyze_events
 from runner_web.memecoin_model import assess_memecoin
 
@@ -74,7 +79,10 @@ def _apply(row: dict, state: dict, at: datetime) -> dict:
         swap_checked_at=sample.get("checked_at") if matching else None,
         swap_window_start=sample.get("window_start") if matching else None,
         swap_window_end=sample.get("window_end") if matching else None,
-        swap_partial=sample.get("partial", True),
+        swap_partial=sample.get("partial", True) if matching else None,
+        swap_received=sample.get("received_transactions") if matching else None,
+        swap_valid=sample.get("valid_transactions") if matching else None,
+        swap_program_seen=sample.get("program_seen") if matching else None,
         swap_state=state.get("attempt_state", "unchecked"),
     )
     if not matching:
@@ -158,6 +166,15 @@ def _collect(row: dict, state: dict, *, at: datetime, rpc: Rpc) -> dict:
         ]
         events = [event for entry in entries for event in parse_events(entry)]
         swaps = _recent_swaps(events, row, at)
+        # Receipts can reference this pool without calling a supported program.
+        # Such a page is not evidence of an inactive market.
+        program_seen = bool(swaps) or any(
+            isinstance(ix, dict)
+            and ix.get("programId") in PROGRAMS.values()
+            and row["pool_address"] in (ix.get("accounts") or [])
+            for entry in entries
+            for _, ix in instruction_rows(entry)
+        )
         next_state.update(
             attempt_state="checked",
             sample={
@@ -170,6 +187,8 @@ def _collect(row: dict, state: dict, *, at: datetime, rpc: Rpc) -> dict:
                 or len(raw) == PAGE_SIZE
                 or len(entries) != len(raw),
                 "received_transactions": len(raw),
+                "valid_transactions": len(entries),
+                "program_seen": program_seen,
                 "events": swaps,
             },
         )
@@ -203,6 +222,7 @@ def enrich_candidates(
         state = store.stream_state(_stream(row))
         if not 0 <= age(state.get("attempted_at"), at) < CACHE_SECONDS:
             if pages >= MAX_PAGES:
+                result[index] = _apply(row, {"attempt_state": "cycle_limit"}, at)
                 result[index]["_trading_evidence_deferred"] = True
                 continue
             pages += 1

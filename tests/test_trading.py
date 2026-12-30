@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit, urlunsplit
 
@@ -348,3 +349,193 @@ def test_provider_checks_identity_amount_impact_and_exit_policy():
     assert provider.quote(MINT, USDC, 25_000_000).impact_bps == 200
     with pytest.raises(ProviderError, match="differs"):
         provider.quote(SOL, USDC, 25_000_000)
+
+
+def test_exits_breach_daily_limit_before_another_queued_buy(trading_db):
+    trader, clock, board, provider = setup_trader()
+    board.append(candidate(token_address="second", id="second"))
+    trader.cycle()
+    clock["at"] += timedelta(seconds=30)
+    board.append(candidate(clock["at"], token_address="third", id="third"))
+    trader.cycle()
+    assert ledger.account(trader.identifier)["reserved_usdc"] == 25_000_000
+
+    # The marks imply a loss below 30 USDC. The subsequent exits lose 31.04.
+    prices = iter([10_500_000, 10_500_000, 9_500_000, 9_500_000])
+    original = provider.quote
+
+    def falling_quotes(input_mint, *args, **kwargs):
+        quote = original(input_mint, *args, **kwargs)
+        if input_mint not in {MINT, "second"}:
+            return quote
+        price = next(prices)
+        return replace(quote, output_raw=price, minimum_raw=price)
+
+    provider.quote = falling_quotes
+    clock["at"] += timedelta(seconds=30)
+    trader.cycle()
+    account = ledger.account(trader.identifier)
+    assert account["realized_usdc"] == -31_040_000
+    assert account["paused"] and account["reserved_usdc"] == 0
+    assert not ledger.rows("trading_positions", trader.identifier, active=True)
+    orders = ledger.rows("trading_orders", trader.identifier)
+    third = next(order for order in orders if order["mint"] == "third")
+    assert third["status"] == "failed" and "Daily loss" in third["reason"]
+
+
+@pytest.mark.parametrize("mode", ["paper", "live"])
+def test_expired_return_quote_blocks_entry_before_commit(trading_db, mode):
+    class Adapter:
+        wallet = "dedicated-wallet"
+
+        def reconcile(self, *args):
+            pass
+
+        def prepare(self, *args):
+            pytest.fail("An expired return quote reached live preparation")
+
+    clock = {"at": AT}
+    provider = FakeJupiter(lambda: clock["at"])
+    trader = Trader(
+        Policy(),
+        mode=mode,
+        clock=lambda: clock["at"],
+        provider=provider,
+        live=Adapter() if mode == "live" else None,
+        source=lambda: [candidate()],
+    )
+    trader.cycle()
+    original = provider.quote
+
+    def expired_return(input_mint, *args, **kwargs):
+        quote = original(input_mint, *args, **kwargs)
+        if input_mint == MINT:
+            return replace(quote, raw={"expireAt": stamp(AT)})
+        return quote
+
+    provider.quote = expired_return
+    clock["at"] += timedelta(seconds=30)
+    trader.cycle()
+    order = ledger.rows("trading_orders", trader.identifier)[0]
+    assert order["status"] == "failed" and order["reason"] == "Swap route expired"
+    assert ledger.account(trader.identifier)["reserved_usdc"] == 0
+    assert not ledger.rows("trading_positions", trader.identifier)
+
+
+def test_eligible_setup_gets_quote_before_skipped_baselines(trading_db):
+    trader, _, board, provider = setup_trader()
+    limit = trader.policy.max_new_signals
+    board.extend(
+        candidate(
+            AT - timedelta(seconds=1),
+            token_address=f"skip{i}",
+            id=f"skip{i}",
+            ratification={"ratified": False},
+        )
+        for i in range(limit)
+    )
+    trader.cycle()
+    assert len(provider.calls) == limit
+    assert provider.calls[0] == (USDC, MINT, trader.policy.entry_usdc)
+    assert [o["mint"] for o in ledger.rows("trading_orders", trader.identifier)] == [MINT]
+    signals = ledger.rows("trading_signals", trader.identifier)
+    assert len(signals) == limit + 1
+    assert sum(s["baseline_units"] is not None for s in signals) == limit
+
+
+def test_interrupted_cycle_records_safe_degraded_heartbeat_and_releases_lease(trading_db):
+    trader, clock, _, _ = setup_trader()
+    trader.cycle()
+    clock["at"] += timedelta(seconds=30)
+
+    def interrupted():
+        raise RuntimeError("private provider URL")
+
+    trader.source = interrupted
+    with pytest.raises(RuntimeError, match="private provider URL"):
+        trader.cycle()
+    account = ledger.account(trader.identifier)
+    health = json.loads(account["health_json"])
+    assert health["state"] == "degraded"
+    assert health["errors"] == ["Trading cycle interrupted"]
+    assert account["heartbeat_at"] == stamp(clock["at"])
+    assert account["lease_token"] is None
+
+
+def test_low_paper_reserve_refills_once_preserving_performance(trading_db):
+    trader, clock, board, _ = setup_trader()
+    with db.connection() as conn:
+        conn.execute(
+            "UPDATE trading_accounts SET sol_lamports=14171520, cash_usdc=978044310,"
+            "gas_usdc=2594779, realized_usdc=-24550469"
+        )
+    health = trader.cycle()
+    assert health["state"] == "ok"
+    acc = ledger.account(trader.identifier)
+    assert acc["sol_lamports"] == 50_000_000
+    assert acc["cash_usdc"] == 978_044_310
+    assert acc["gas_usdc"] == 2_594_779
+    assert acc["realized_usdc"] == -24_550_469
+    assert acc["reserved_usdc"] == 25_000_000
+    restarted = Trader(
+        Policy(), clock=lambda: clock["at"], source=lambda: board, provider=trader.provider
+    )
+    restarted.cycle()
+    with db.connection() as conn:
+        refills = conn.execute(
+            "SELECT * FROM trading_ledger WHERE kind='paper_fee_refill'"
+        ).fetchall()
+        events = conn.execute(
+            "SELECT * FROM trading_events WHERE kind='paper_fee_refill'"
+        ).fetchall()
+    assert len(refills) == len(events) == 1
+    assert refills[0]["sol_delta_lamports"] == 35_828_480
+    assert refills[0]["gas_usdc"] == refills[0]["cash_delta_usdc"] == 0
+    assert json.loads(events[0]["detail_json"]) == json.loads(refills[0]["receipt_json"])
+
+
+def test_low_live_reserve_is_reported_without_refill(trading_db):
+    class Adapter:
+        wallet = "dedicated-wallet"
+
+        def reconcile(self, *args):
+            pass
+
+    trader = Trader(
+        Policy(),
+        mode="live",
+        live=Adapter(),
+        clock=lambda: AT,
+        provider=FakeJupiter(lambda: AT),
+        source=lambda: [candidate()],
+    )
+    with db.connection() as conn:
+        conn.execute("UPDATE trading_accounts SET sol_lamports=14171520")
+    health = trader.cycle()
+    assert health["state"] == "degraded"
+    assert health["fee_shortfall_lamports"] == 5_828_480
+    assert ledger.account(trader.identifier)["sol_lamports"] == 14_171_520
+    assert not ledger.rows("trading_orders", trader.identifier)
+    assert ledger.rows("trading_signals", trader.identifier)[0]["reason"] == ledger.FEE_BLOCKED
+
+
+def test_fee_budget_covers_every_exit_at_max_cost(trading_db):
+    trader, clock, board, provider = setup_trader()
+    quote = provider.quote
+    provider.quote = lambda *args, **kw: replace(quote(*args, **kw), fee_lamports=5_000_000)
+    provider.gas_cost = lambda _: 250_000
+    provider.output = 24_300_000
+    with db.connection() as conn:
+        conn.execute("UPDATE trading_accounts SET sol_lamports=30000000")
+    board[:] = [candidate(token_address=f"mint{i}", id=f"coin{i}") for i in range(4)]
+    trader.cycle()
+    assert len(ledger.rows("trading_orders", trader.identifier)) == 2
+    clock["at"] += timedelta(seconds=30)
+    trader.cycle()
+    assert len(ledger.rows("trading_positions", trader.identifier, active=True)) == 2
+    for row in board:
+        row["early"]["state"] = "avoid"
+    clock["at"] += timedelta(seconds=30)
+    trader.cycle()
+    assert not ledger.rows("trading_positions", trader.identifier, active=True)
+    assert ledger.account(trader.identifier)["sol_lamports"] == trader.policy.min_sol_lamports
