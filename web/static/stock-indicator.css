@@ -170,3 +170,9 @@ h1 .ratified-mark{font-size:12px}
 [data-token-replay] .well-bull,[data-token-replay] .well-bear{stroke-width:3}
 [data-token-replay] .map-glyph[data-well] .map-glyph-sentiment{stroke:transparent;stroke-dasharray:none;stroke-width:8}
 @media(max-width:500px){.indicator-glyph--well{width:44px}.indicator-glyph--well .well-glyph{width:44px;height:44px}.well-score-label{font-size:11px}}
+
+/* Preserve both ends of the abbreviated address beside a long price. */
+@media (max-width: 400px) {
+  .market-memecoins .ticker-name {display:flex;align-items:flex-start}
+  .market-memecoins .ticker-symbol strong {max-width:100%;white-space:normal;overflow-wrap:anywhere}
+}

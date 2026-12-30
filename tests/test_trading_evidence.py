@@ -133,7 +133,9 @@ def test_wrong_mint_pool_old_future_and_duplicate_transactions_do_not_count():
         [candidate()], at=AT, policy=Policy(), rpc=lambda _: page(entries)
     )[0]
     assert result["memecoin_assessment"]["sentiment"]["observed_swaps"] == 1
-    assert "Sample at least three recent swaps" in entry_reasons(result, Policy(), AT)
+    assert entry_reasons(result, Policy(), AT) == [
+        "Recent pool swaps: 1 of 3 distinct transactions (partial sample)"
+    ]
 
 
 def test_successful_empty_page_is_checked_but_does_not_pass_or_repeat():
@@ -146,7 +148,7 @@ def test_successful_empty_page_is_checked_but_does_not_pass_or_repeat():
     result = evidence.enrich_candidates([candidate()], at=AT, policy=Policy(), rpc=rpc)[0]
     assert result["memecoin_assessment"]["coverage"]["swap_state"] == "empty"
     assert not result.get("_trading_evidence_deferred")
-    assert entry_reasons(result, Policy(), AT) == ["Sample at least three recent swaps"]
+    assert entry_reasons(result, Policy(), AT) == ["Pool sample returned no transactions"]
     evidence.enrich_candidates(
         [candidate()], at=AT + timedelta(seconds=59), policy=Policy(), rpc=rpc
     )
@@ -186,6 +188,8 @@ def test_bounded_fairness_puts_unchecked_pool_before_retry():
 
     first = evidence.enrich_candidates(rows, at=AT, policy=Policy(), rpc=rpc)
     assert len(calls) == 2 and all(row["_trading_evidence_deferred"] for row in first)
+    assert entry_reasons(first[0], Policy(), AT) == ["Pool swap read failed"]
+    assert entry_reasons(first[2], Policy(), AT) == ["Pool swap read deferred by cycle limit"]
     evidence.enrich_candidates(rows, at=AT + timedelta(seconds=61), policy=Policy(), rpc=rpc)
     assert len(calls) == 4 and calls[2] == rows[2]["pool_address"]
 
@@ -193,7 +197,7 @@ def test_bounded_fairness_puts_unchecked_pool_before_retry():
 def test_static_risk_gates_prevent_paid_work_and_global_refresh_is_not_token_coverage():
     row = candidate()
     row["memecoin_assessment"]["sentiment"]["observed_swaps"] = 20
-    assert entry_reasons(row, Policy(), AT) == ["Refresh this pool's swap evidence"]
+    assert entry_reasons(row, Policy(), AT) == ["Pool swaps not sampled"]
     for field, value in [
         ("ratification", {"ratified": False}),
         ("trading_checks", {}),
@@ -269,6 +273,7 @@ def test_default_rpc_preserves_shared_non_price_budget_and_timeout(monkeypatch):
     result = evidence.enrich_candidates([rows[2]], at=AT, policy=Policy())[0]
     assert result["_trading_evidence_deferred"]
     assert result["memecoin_assessment"]["coverage"]["swap_state"] == "budget_exhausted"
+    assert entry_reasons(result, Policy(), AT) == ["Pool swap credit budget exhausted"]
     assert len(requests) == 2
     store.reserve_credits(10, at=AT, lane="price")
     assert store.budget_status(at=AT)["remaining_credits"] == 0
@@ -326,4 +331,41 @@ def test_multi_wallet_transaction_keeps_wallet_analysis_but_counts_once():
     sentiment = result["memecoin_assessment"]["sentiment"]
     assert sentiment["net_buyers"] == 2
     assert sentiment["observed_swaps"] == 1
-    assert "Sample at least three recent swaps" in entry_reasons(result, Policy(), AT)
+    assert entry_reasons(result, Policy(), AT) == [
+        "Recent pool swaps: 1 of 3 distinct transactions"
+    ]
+
+
+@pytest.mark.parametrize(
+    "kind, reason",
+    [
+        ("invalid", "No valid pool transactions in the sample (partial sample)"),
+        ("unsupported", "No supported pool program found in the sample"),
+        ("undecoded", "No matching recent pool swaps decoded"),
+    ],
+)
+def test_receipts_without_matching_swaps_are_distinct_from_empty_reads(kind, reason):
+    tx = transaction(1)
+    ix = tx["transaction"]["message"]["instructions"][0]
+    if kind == "invalid":
+        tx["meta"]["err"] = "failed"
+    elif kind == "unsupported":
+        ix["programId"] = WALLET
+    else:
+        ix["data"] = helius._encode(bytes(32))
+    result = evidence.enrich_candidates(
+        [candidate()], at=AT, policy=Policy(), rpc=lambda _: page([tx])
+    )[0]
+    for row in (result, evidence.apply_cached_evidence(candidate(), at=AT)):
+        coverage = row["memecoin_assessment"]["coverage"]
+        assert coverage["swap_received"] == 1
+        assert coverage["swap_valid"] == (0 if kind == "invalid" else 1)
+        assert entry_reasons(row, Policy(), AT) == [reason]
+
+
+def test_empty_sample_never_uses_an_incidental_count():
+    result = evidence.enrich_candidates(
+        [candidate()], at=AT, policy=Policy(), rpc=lambda _: page([])
+    )[0]
+    result["memecoin_assessment"]["sentiment"]["observed_swaps"] = 100
+    assert entry_reasons(result, Policy(), AT) == ["Pool sample returned no transactions"]

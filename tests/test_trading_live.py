@@ -236,6 +236,53 @@ def test_live_signs_only_after_simulation_and_saves_before_send(trading_db):
     assert len(ledger.rows("trading_positions", identifier)) == 1
 
 
+@pytest.mark.parametrize("gate", ["pause", "quote", "route", "signal", "fees"])
+@pytest.mark.parametrize("already_sent", [False, True])
+def test_blocked_buy_only_observes_finality_or_expiry(trading_db, gate, already_sent):
+    live, quote, chain, wire = execution()
+    identifier, token, order = reserve(live)
+    if gate == "route":
+        quote.raw["expireAt"] = stamp(AT + timedelta(seconds=2))
+    if gate == "signal":
+        with connection() as db:
+            db.execute(
+                "UPDATE trading_signals SET observed_at=? WHERE id=?",
+                (stamp(AT - timedelta(seconds=179)), order["signal_id"]),
+            )
+    live.prepare(identifier, token, order, quote, AT)
+    saved = ledger.rows("trading_orders", identifier)[0]
+    if already_sent:
+        live.recover(identifier, token, saved, AT)
+        assert len(wire.sent) == 1
+        saved = ledger.rows("trading_orders", identifier)[0]
+
+    if gate == "pause":
+        ledger.pause(identifier, "Operator pause", AT)
+    if gate == "fees":
+        with connection() as db:
+            db.execute(
+                "UPDATE trading_accounts SET sol_lamports=19999999 WHERE id=?", (identifier,)
+            )
+    # Time may advance during the finality checks themselves.
+    later = AT + timedelta(seconds=11 if gate == "quote" else 2)
+    wire.clock = lambda: later
+    live.recover(identifier, token, saved, AT)
+    assert len(wire.sent) == int(already_sent)
+    assert ledger.rows("trading_orders", identifier)[0]["attempts"] == int(already_sent)
+    assert ledger.account(identifier)["reserved_usdc"] == 25_000_000
+
+    if already_sent:
+        chain.receipt = finalized(saved, live)
+    else:
+        chain.height = 251
+    live.recover(identifier, token, saved, later)
+    assert ledger.account(identifier)["reserved_usdc"] == 0
+    assert ledger.rows("trading_orders", identifier)[0]["status"] == (
+        "filled" if already_sent else "failed"
+    )
+    assert len(wire.sent) == int(already_sent)
+
+
 @pytest.mark.parametrize("failed", [True, False])
 def test_finalized_failure_or_expiry_releases_the_reservation_once(trading_db, failed):
     live, quote, chain, wire = execution()
@@ -299,6 +346,19 @@ def test_unexpected_finalized_output_pauses_and_preserves_evidence(trading_db):
     assert evidence["review_required"] is True
     assert evidence["signature"] == saved["signature"]
     assert evidence["credit_raw"] == "1"
+
+    # A later RPC history gap must never turn finalized evidence into
+    # an unlanded order, even with a stale worker snapshot or past expiry.
+    chain.receipt = None
+    ledger.pause(identifier, "Operator resumed", AT, paused=False)
+    live.recover(identifier, token, saved, AT)
+    chain.height = 251
+    live.recover(identifier, token, ledger.rows("trading_orders", identifier)[0], AT)
+    reviewed = ledger.rows("trading_orders", identifier)[0]
+    assert reviewed["status"] == "checking"
+    assert json.loads(reviewed["result_json"]) == evidence
+    assert ledger.account(identifier)["reserved_usdc"] == 25_000_000
+    assert wire.sent == []
 
 
 @pytest.mark.parametrize("change", ["simulation", "delegate", "controls", "amount", "program"])

@@ -136,6 +136,66 @@ def pause(identifier: str, reason: str, at: datetime, *, paused: bool = True) ->
         event(db, identifier, "pause" if paused else "resume", {"reason": reason}, at)
 
 
+class InsufficientFees(ValueError):
+    """An order would deplete the protected fee reserve."""
+
+
+FEE_BLOCKED = "SOL reserve cannot cover entry and exit fees"
+
+
+def fee_budget(policy: Policy, positions: int, pending_buys: int) -> int:
+    # A pending buy needs both legs. Open positions still need an exit, even
+    # when an exit order has already been submitted.
+    return policy.min_sol_lamports + (positions + 2 * pending_buys) * policy.max_fee_lamports
+
+
+def account_fees(db, identifier: str, policy: Policy) -> tuple[int, int]:
+    row = db.execute(
+        "SELECT sol_lamports,"
+        "(SELECT COUNT(*) FROM trading_positions WHERE account_id=a.id AND status='open') AS held,"
+        "(SELECT COUNT(*) FROM trading_orders WHERE account_id=a.id AND side='buy' "
+        "AND status IN ('queued','prepared','submitted','checking')) AS pending "
+        "FROM trading_accounts a WHERE id=?",
+        (identifier,),
+    ).fetchone()
+    return row["sol_lamports"], fee_budget(policy, row["held"], row["pending"])
+
+
+def restore_paper_fees(identifier: str, token: str, policy: Policy, at: datetime) -> None:
+    """Restore simulated fee inventory without reversing previously expensed fees."""
+    if identifier != account_id("paper"):
+        return
+    with locked(identifier, token, at) as db:
+        balance, committed = account_fees(db, identifier, policy)
+        # Cover legacy positions and queued orders, or restore capacity for
+        # the first round trip when a paper account runs low.
+        if balance >= max(committed, fee_budget(policy, 0, 1)):
+            return
+        delta = policy.initial_sol - balance
+        if delta <= 0:
+            return
+        changed = db.execute(
+            "UPDATE trading_accounts SET sol_lamports=? WHERE id=? AND mode='paper' "
+            "AND policy_hash=? AND sol_lamports=?",
+            (policy.initial_sol, identifier, policy.fingerprint, balance),
+        )
+        if changed.rowcount != 1:
+            raise ValueError("Paper reserve changed during replenishment")
+        receipt = {
+            "reason": "Restored virtual SOL fee reserve",
+            "before_lamports": balance,
+            "after_lamports": policy.initial_sol,
+            "delta_lamports": delta,
+            "policy": policy.fingerprint,
+        }
+        db.execute(
+            "INSERT INTO trading_ledger(id,account_id,kind,cash_delta_usdc,sol_delta_lamports,"
+            "gas_usdc,recorded_at,receipt_json) VALUES(?,?,'paper_fee_refill',0,?,0,?,?)",
+            (secrets.token_hex(16), identifier, delta, stamp(at), encode(receipt)),
+        )
+        event(db, identifier, "paper_fee_refill", receipt, at)
+
+
 def reserve_buy(
     identifier: str, token: str, signal: dict[str, Any], policy: Policy, at: datetime
 ) -> str | None:
@@ -160,10 +220,10 @@ def reserve_buy(
             or acc["cash_usdc"] - acc["reserved_usdc"] < policy.entry_usdc
             or positions["cost"] + acc["reserved_usdc"] + policy.entry_usdc
             > policy.max_exposure_usdc
-            or acc["sol_lamports"]
-            < policy.min_sol_lamports + (pending + 1) * policy.max_fee_lamports
         ):
             return None
+        if acc["sol_lamports"] < fee_budget(policy, positions["n"], pending + 1):
+            raise InsufficientFees(FEE_BLOCKED)
         exists = db.execute(
             "SELECT 1 FROM trading_positions WHERE account_id=? AND mint=? AND status='open'",
             (identifier, signal["mint"]),

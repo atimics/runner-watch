@@ -366,3 +366,14 @@ def test_token_guide_and_filters_stay_with_board_during_refresh(page, width):
     expect(guide).to_be_focused()
     guide.press("Enter")
     expect(page.locator("#ratified-meaning")).to_be_hidden()
+
+
+def test_narrow_token_address_does_not_overlap_price(page):
+    page.set_viewport_size({"width": 320, "height": 700})
+    board = listing("memecoins", [screens.sample("memecoins")])
+    board["rows"][0].update(name="97FCbG…RrETCH", value="$0.00004", ratified=True)
+    start_list(page, board)
+    name = page.locator(".ticker-symbol strong").bounding_box()
+    price = page.locator(".ticker-value strong").bounding_box()
+    assert name["x"] + name["width"] <= price["x"]
+    expect(page.locator(".ticker-symbol strong")).to_have_text("97FCbG…RrETCH")

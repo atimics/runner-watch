@@ -25,6 +25,11 @@ this check. Deferred reads retain the original SETUP decision and its three-minu
 entry deadline across restarts. A failed or budget-limited read cannot refresh
 the evidence timestamp. An empty successful sample is recorded as empty.
 
+Qualifying entries get the first quotes before skipped candidates use
+the baseline budget. Decision records distinguish missing samples from
+empty pages, unsupported programs, unmatched transactions and low counts.
+A deferred read keeps the last attempted evidence if its deadline expires.
+
 Candidate quote rejections, such as excessive price impact, remain attached to
 that candidate. They do not report a provider outage or block unrelated entries.
 Transport failures and unavailable position exits retain their health controls.
@@ -61,6 +66,21 @@ token leaves the board or every browser is closed.
 Paper cash starts at 1,000 virtual USDC. The separate 0.05 virtual SOL reserve
 pays estimated network and token-account costs. An entry reserves USDC before
 it can fill. Token quantities use raw integer units.
+
+At reservation, each queued buy must have room for both the entry fee
+and an eventual exit fee at the configured maximum. Every open position
+retains its exit allowance. The minimum SOL balance stays protected.
+The default requirement for the first buy is 0.020 SOL.
+
+Before processing orders and again before new signals, if the paper
+fee reserve falls below the first
+round trip requirement or existing commitments, the worker restores
+virtual SOL up to the original paper allocation. The ledger and event
+journal each record the change as `paper_fee_refill`. The credit changes
+only simulated SOL inventory. Cash, accrued fees, equity, realized results,
+loss limits and prior signals are preserved. Live wallets never receive
+this adjustment. A shortfall appears on the desk with the additional
+SOL required to queue a buy.
 
 A paper entry waits at least three seconds. A later worker cycle requests a new
 size-specific quote. Its fill uses the quote's slippage minimum and a further
@@ -157,7 +177,11 @@ therefore be a smaller set than Jupiter's full route catalogue.
 
 A transaction's signed bytes, signature, quote, and block-height expiry are
 saved together before submission. After a lost reply or restart, the worker
-checks that same signature and can submit the same bytes again. Finalized
+checks that same signature. A buy can be sent again only while the signal
+and quote remain current, entries are enabled and the order is eligible.
+A blocked buy remains under observation until its signature resolves.
+A finalized receipt marked for review keeps its reservation even if a
+later history lookup returns no result. Finalized
 transaction balance changes settle the ledger. A finalized block height beyond
 expiry and an absent historical signature release an unlanded reservation.
 Unexpected finalized balances preserve the order for operator review.
