@@ -55,6 +55,8 @@
   {% if screen is defined and screen.market == 'sports' %}<link rel="stylesheet" href="/static/sports-row.css?v={{ static_version }}"><link rel="stylesheet" href="/static/prediction-ticker.css?v={{ static_version }}">{% endif %}
   {% if screen is defined and screen.market in ["stocks", "memecoins", "sports"] %}<link rel="stylesheet" href="/static/stock-indicator.css?v={{ static_version }}">{% endif %}
   {% if screen is defined and screen.market in ["stocks", "memecoins"] %}<link rel="stylesheet" href="/static/sigil-hover.css?v={{ static_version }}">{% endif %}
+  {% set token_board = screen is defined and screen.market == 'memecoins' and screen.kind == 'list' %}
+  {% if token_board %}<link rel="stylesheet" href="/static/memecoin-guide.css?v={{ static_version }}">{% endif %}
   {% block detail_head %}{% endblock %}
   <meta name="description" content="{% block screen_description %}{% if share %}{{ share.summary }}{% endif %}{% endblock %}">
   {% if share %}
@@ -82,6 +84,18 @@
 {% set ratified_available = screen is defined and screen.kind == 'list' and screen.market in ['stocks', 'memecoins'] and not screen.shared_stock_directory %}
 {% set ratified_only = ratified_available and request.query_params.get('ratified') == '1' %}
 <div class="market-screen{% if screen is defined and screen.market in ['memecoins', 'sports'] %} anchor-{{ screen.market }}{% endif %}">
+  {% if screen is defined %}
+  {% set board_time %}
+    {% if screen.updated_label %}<span class="fresh">{{ 'Board refreshed' if screen.market == 'stocks' else 'Updated' }} {{ screen.updated_label }}</span>{% endif %}
+  {% endset %}
+  {% set board_filters %}
+    {% if screen.counts or ratified_available %}<div class="tag-filters" data-tag-filters aria-label="Filter results">
+      {% if ratified_available %}<button type="button" class="chip chip-ratified" data-ratified-filter aria-pressed="{{ 'true' if ratified_only else 'false' }}" aria-describedby="ratified-meaning"><span data-ratified-count>{{ screen.ratified_count }}</span> Ratified</button>{% endif %}
+      {% for tone in ['running','setup','extended','avoid','watch','paused','lean','pass','model-only','above','below','level','model','pending'] %}{% if screen.counts.get(tone) %}<button type="button" class="chip chip-{{ tone }}" data-tag="{{ tone }}" aria-pressed="false"><i></i><span data-tag-count>{{ screen.counts[tone] }}</span> {{ tone|replace('-', ' ') }}</button>{% endif %}{% endfor %}
+      <button type="button" class="chip chip-all" data-tag="" aria-pressed="true" hidden>All</button>
+    </div>{% endif %}
+  {% endset %}
+  {% endif %}
   {% block topbar %}
   <header class="topbar">
     <a class="brand" href="{{ runners_origin }}/" aria-label="RATi home">RATi<span>●</span></a>
@@ -91,12 +105,10 @@
     {% if market_clock and screen.market == 'stocks' %}
     <span class="clock" title="{{ market_clock.label }} · {{ market_clock.data_note }}"><i class="{{ 'live' if market_clock.scanner_active else 'idle' }}"></i><b>{{ {'pre':'PRE','regular':'REG','after':'AH','overnight':'OVN'}.get(market_clock.session, 'CLOSED') }}</b><span>Now {{ market_clock.eastern_now[11:16] }} ET</span></span>
     {% endif %}
-    {% if screen.updated_label %}<span class="fresh">{{ 'Board refreshed' if screen.market == 'stocks' else 'Updated' }} {{ screen.updated_label }}</span>{% endif %}
-    {% if screen.counts or ratified_available %}<div class="tag-filters" data-tag-filters aria-label="Filter results">
-      {% if ratified_available %}<button type="button" class="chip chip-ratified" data-ratified-filter aria-pressed="{{ 'true' if ratified_only else 'false' }}" aria-describedby="ratified-meaning"><span data-ratified-count>{{ screen.ratified_count }}</span> Ratified</button>{% endif %}
-      {% for tone in ['running','setup','extended','avoid','watch','paused','lean','pass','model-only','above','below','level','model','pending'] %}{% if screen.counts.get(tone) %}<button type="button" class="chip chip-{{ tone }}" data-tag="{{ tone }}" aria-pressed="false"><i></i><span data-tag-count>{{ screen.counts[tone] }}</span> {{ tone|replace('-', ' ') }}</button>{% endif %}{% endfor %}
-      <button type="button" class="chip chip-all" data-tag="" aria-pressed="true" hidden>All</button>
-    </div>{% endif %}
+    {% if not token_board %}
+      {{ board_time }}
+      {{ board_filters }}
+    {% endif %}
     <form class="search" method="get" action="{{ base }}" role="search" data-market="{{ screen.market }}">
       <input type="hidden" name="view" value="list">
       {% if screen.shared_stock_directory %}<input type="hidden" name="coverage" value="shared">{% endif %}
@@ -112,11 +124,18 @@
   <main id="content">
   {% block screen_main %}
   {% if screen.kind != 'detail' %}
+    {% if token_board %}
+    <div class="token-toolbar">
+      <div class="token-heading"><h1>{{ screen.label }}</h1>{{ board_time }}</div>
+      {% include '_memecoin_guide.html' %}
+      {{ board_filters }}
+    </div>
+    {% endif %}
     <div data-live-surface>
     {% if screen.session_note %}<p class="stock-session-note" role="status">{{ screen.session_note }}</p>{% endif %}
     {% if screen.ranking_status %}<p class="ranking-status" role="status">{{ screen.ranking_status }}</p>{% endif %}
     {% if screen.market == 'stocks' and screen.stale_assessments %}<p class="stock-freshness-note" role="status">{{ screen.stale_assessments }} stock assessment{{ '' if screen.stale_assessments == 1 else 's' }} {{ 'needs' if screen.stale_assessments == 1 else 'need' }} a refresh. The prices shown may be newer than those checks.</p>{% endif %}
-    {% if ratified_available %}<p id="ratified-meaning" class="ratified-meaning"><strong>Ratified</strong> means it passed our checks on the evidence we could verify at the time. <a href="https://trust.rati.chat/">Read the RATi Rules</a>.</p>{% endif %}
+    {% if ratified_available and not token_board %}<p id="ratified-meaning" class="ratified-meaning"><strong>Ratified</strong> means it passed our checks on the evidence we could verify at the time. <a href="https://trust.rati.chat/">Read the RATi Rules</a>.</p>{% endif %}
     {% if screen.market == 'stocks' %}
       {% if screen.shared_stock_directory %}<p class="ratified-meaning"><strong>Shared stock coverage</strong> · <a href="/">Scanner board</a>{% if not screen.query %}<br>Recently added stocks. Search for any ticker in shared coverage.{% endif %}</p>
       {% else %}<p class="ratified-meaning"><a href="/?coverage=shared">Shared stock coverage</a></p>{% endif %}
@@ -129,7 +148,6 @@
       {% endif %}
     {% endif %}
     {% if screen.rows %}
-      {% if screen.market == 'memecoins' %}<p class="board-scope">Tags compare recent trading with earlier windows. SETUP means volume or buyer activity is speeding up before the price has run. WATCH marks copycat activity while trading pace is quiet. AVOID marks a thin pool, collapsing price, staged buying, or creator selling.</p>{% endif %}
       <div class="ticker-list market-{{ screen.market }}" data-tag-list aria-label="{{ 'Events' if screen.market == 'sports' else 'Tokens' if screen.market == 'memecoins' else 'Tickers' }}">{% for item in screen.rows %}<a class="ticker{% if screen.market == 'sports' %} sports-matchup{% endif %}{% if item.announced %} is-new{% endif %}" href="{{ item.href }}" data-tag="{{ item.tag_tone }}"{% if screen.market in ['stocks', 'memecoins'] %} data-ratified="{{ 'true' if item.ratified else 'false' }}" data-chart-offset="{{ item.chart_offset }}"{% endif %}{% if ratified_only and not item.ratified %} hidden{% endif %}{% if item.eligibility_note %} title="{{ item.eligibility_note }}"{% endif %}>
         {% if screen.market == 'sports' and item.ticker is defined and item.matchup is not defined %}
         {% include '_sports_golf_row.html' %}

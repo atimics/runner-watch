@@ -339,3 +339,30 @@ def test_late_coin_map_uses_latest_score(page):
     page.locator(".map-score-center").press("Enter")
     expect(page.locator(".map-center-score")).to_have_text("72")
     expect(page.locator("[data-replay-selection] h3")).to_have_count(0)
+
+
+@pytest.mark.parametrize("width", [320, 390, 1024])
+def test_token_guide_and_filters_stay_with_board_during_refresh(page, width):
+    page.set_viewport_size({"width": width, "height": 844})
+    state = ratified_board(page, "memecoins")
+    expect(page.locator(".topbar [data-tag-filters]")).to_have_count(0)
+    expect(page.locator(".token-toolbar h1")).to_have_text("Memecoins")
+    expect(page.locator("#ratified-meaning")).to_be_hidden()
+    if width >= 1024:
+        nav = page.locator(".markets").bounding_box()
+        search = page.locator(".topbar .search").bounding_box()
+        assert nav["y"] <= search["y"] < nav["y"] + nav["height"]
+    assert page.locator(".ticker").first.bounding_box()["y"] < 300
+    guide = page.locator(".memecoin-guide summary")
+    guide.focus()
+    guide.press("Enter")
+    expect(page.locator("#ratified-meaning a")).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    state["items"][0]["ratification"]["ratified"] = False
+    with page.expect_response(page.url):
+        page.clock.fast_forward(60_000)
+    expect(page.locator("[data-ratified-filter]")).to_have_text("1 Ratified")
+    expect(page.locator("#ratified-meaning")).to_be_visible()
+    expect(guide).to_be_focused()
+    guide.press("Enter")
+    expect(page.locator("#ratified-meaning")).to_be_hidden()

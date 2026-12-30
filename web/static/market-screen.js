@@ -68,6 +68,13 @@
     filterControls();
   }
   function refreshBoardStatus(next) {
+    const heading = document.querySelector('.token-heading');
+    if (heading) {
+      heading.querySelector('.fresh')?.remove();
+      const time = next.querySelector('.token-heading .fresh');
+      if (time) heading.append(time);
+      return;
+    }
     const markets = document.querySelector('.topbar .markets');
     const header = next.querySelector('.topbar');
     if (!markets || !header) return;

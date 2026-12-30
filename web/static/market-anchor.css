@@ -4,7 +4,6 @@
 .anchor-memecoins .asset-heading>div,.anchor-sports .asset-heading>div{min-width:0}
 .anchor-memecoins .asset-heading .eyebrow,.anchor-memecoins .asset-heading h1,.anchor-sports .asset-heading h1{overflow-wrap:anywhere}
 .anchor-memecoins .row-assessment,.anchor-sports .row-assessment{display:flex;flex-direction:column;align-items:center;text-align:center;min-width:0;font-variant-numeric:tabular-nums}
-.anchor-memecoins .board-scope{margin:0;padding:10px 0;color:var(--muted);font-size:11px;line-height:1.5}
 .row-assessment>strong{font-size:18px;font-weight:650}.row-assessment>small{font-size:9px;line-height:1.2;color:var(--muted)}
 .assessment-pending{font-size:24px;line-height:1;color:var(--muted)}
 .token-contract{display:flex;align-items:flex-start;gap:12px;color:var(--muted);font-size:12px}.token-contract details{flex:1;min-width:0}.token-contract summary{cursor:pointer;padding:10px 0}.token-contract code{display:block;overflow-wrap:anywhere;user-select:all;color:var(--text);font-size:11px}.token-contract button{min-height:36px;border:1px solid var(--line);border-radius:8px;color:var(--accent);background:var(--panel);padding:6px 12px}
@@ -30,3 +29,20 @@
 }
 @media(max-width:360px){.row-assessment .ticker-score{width:30px}.row-assessment>small{font-size:8px}}
 .anchor-memecoins .pool-state{margin:4px 0 16px;padding:10px 14px;border:1px solid color-mix(in srgb,var(--red) 45%,transparent);border-radius:10px;background:color-mix(in srgb,var(--red) 12%,transparent);color:var(--text);font-size:14px;line-height:1.4}.anchor-memecoins .pool-state[hidden]{display:none}.anchor-memecoins [data-market-assessment][hidden]{display:none}
+
+/* Token filters belong to the board. Keep them outside the live row swap. */
+.anchor-memecoins main:has(.token-toolbar){padding-top:16px}
+.token-toolbar{display:grid;grid-template-columns:minmax(0,1fr) 100px;margin-bottom:14px}
+.token-heading{grid-area:1 / 1;align-self:start;z-index:1;display:flex;align-items:center;flex-wrap:wrap;column-gap:14px;width:fit-content;min-height:40px}
+.token-heading h1{font-size:24px;line-height:1.25;letter-spacing:-.035em;margin:0}
+.token-toolbar .tag-filters{grid-column:1 / -1;justify-content:flex-start;gap:7px;margin-top:10px}
+.token-toolbar .chip{min-height:32px;border-radius:8px;padding:5px 11px;font-size:12px;font-weight:550;font-variant-numeric:tabular-nums;text-transform:capitalize}
+.token-toolbar .chip:hover{border-color:currentColor}
+.token-toolbar .chip[aria-pressed="true"]{background:var(--accent-soft);border-color:var(--accent);color:var(--text)}
+@media(max-width:600px){
+  .anchor-memecoins main:has(.token-toolbar){padding-top:10px}
+  .token-heading h1{font-size:21px}
+  .token-heading{column-gap:10px}
+  .token-toolbar .tag-filters{gap:5px}
+  .token-toolbar .chip{padding:5px 8px;min-height:38px;gap:4px}
+}
