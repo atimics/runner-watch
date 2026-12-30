@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 
 from starlette.requests import Request
 
@@ -10,8 +11,10 @@ from runner_web import main as web
 
 def test_chart_batch_pages_cover_the_whole_board_without_per_row_calls(monkeypatch):
     limits, batches = [], []
+    loop_thread = threading.get_ident()
 
     def pulse_data(*, offset, limit):
+        assert threading.get_ident() != loop_thread
         limits.append((offset, limit))
         rows = [{"ticker": f"STK{i}"} for i in range(offset, min(offset + limit, 120))]
         return {

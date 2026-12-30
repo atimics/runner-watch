@@ -8415,7 +8415,7 @@ def pulse_api(
 @app.get("/api/pulse/charts")
 async def pulse_charts_api(request: Request, offset: int = 0) -> Response:
     enforce_rate(request, "pulse-charts", limit=20, seconds=60)
-    page = pulse_data(offset=offset, limit=50)
+    page = await run_in_threadpool(pulse_data, offset=offset, limit=50)
     tickers = [row["ticker"] for row in page["rows"]]
     payload = await run_in_threadpool(ticker_charts_payload, tickers)
     return _conditional_json_response(
@@ -9450,14 +9450,14 @@ def _check_call_price(expected: float | None, current: float) -> None:
 
 
 @app.get("/api/screens/stocks/{ticker}/chart")
-async def screen_stock_chart(ticker: str, request: Request) -> dict[str, Any]:
+def screen_stock_chart(ticker: str, request: Request) -> dict[str, Any]:
     from runner_web.market_screens import series
 
     enforce_rate(request, "ticker-chart", limit=90, seconds=60)
     normalized = _clean_ticker(ticker)
     if not _ticker_exists(normalized):
         raise HTTPException(404, "Ticker not found")
-    payload = await run_in_threadpool(ticker_chart_detail_payload, normalized)
+    payload = ticker_chart_detail_payload(normalized)
     return _conditional_json_response(
         request,
         {
@@ -9469,7 +9469,7 @@ async def screen_stock_chart(ticker: str, request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/screens/stocks/{ticker}/quote")
-async def screen_stock_quote(ticker: str, request: Request) -> dict[str, Any]:
+def screen_stock_quote(ticker: str, request: Request) -> dict[str, Any]:
     from runner_web.market_screens import row
 
     enforce_rate(request, "ticker-quote", limit=60, seconds=60)
@@ -9477,7 +9477,7 @@ async def screen_stock_quote(ticker: str, request: Request) -> dict[str, Any]:
     coverage = _shared_stock_coverage(normalized)
     if not coverage and not _known_ticker(normalized):
         raise HTTPException(404, "Ticker not found")
-    current = await run_in_threadpool(ticker_quote, normalized)
+    current = ticker_quote(normalized)
     if not current or current.get("price") is None:
         raise HTTPException(404, "Price pending")
     if coverage:
@@ -9511,22 +9511,22 @@ def screen_coin_quote(coin_id: str, request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/t/{ticker}/chart")
-async def ticker_chart_api(ticker: str, request: Request) -> JSONResponse:
+def ticker_chart_api(ticker: str, request: Request) -> JSONResponse:
     enforce_rate(request, "ticker-chart", limit=90, seconds=60)
     normalized = _clean_ticker(ticker)
     if not _ticker_exists(normalized):
         raise HTTPException(404, "Ticker not found")
-    payload = await run_in_threadpool(ticker_chart_detail_payload, normalized)
+    payload = ticker_chart_detail_payload(normalized)
     return JSONResponse(payload)
 
 
 @app.get("/api/t/{ticker}/quote")
-async def ticker_quote_api(ticker: str, request: Request) -> JSONResponse:
+def ticker_quote_api(ticker: str, request: Request) -> JSONResponse:
     enforce_rate(request, "ticker-quote", limit=60, seconds=60)
     normalized = _clean_ticker(ticker)
     if not (_known_ticker(normalized) or _shared_stock_coverage(normalized)):
         raise HTTPException(404, "Ticker not found")
-    quote = await run_in_threadpool(ticker_quote, normalized)
+    quote = ticker_quote(normalized)
     if quote is None:
         raise HTTPException(404, "No quote is available yet")
     return JSONResponse(quote, headers={"Cache-Control": "private, max-age=15"})
