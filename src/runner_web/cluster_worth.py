@@ -87,11 +87,19 @@ def _candidate_accessions(database: Any, ciks: list[str], known_at: str) -> list
             )"""
             for field in ("owners", "positions")
         )
+    # Most individual lookups have very few reporters. Reject non-matching
+    # text cheaply before decoding, then check the full identity as usual.
+    # Keep this filter bounded even for a whole board of reporters.
+    hints = ciks if len(ciks) <= 4 else []
+    if hints:
+        contains = "strpos" if database.backend == "postgres" else "instr"
+        prefilter = " OR ".join(f"{contains}(evidence_json, ?) > 0" for _ in hints)
+        evidence = f"(({prefilter}) AND ({evidence}))"
     rows = database.execute(
         f"WITH wanted(cik) AS ({wanted}) "
         f"SELECT accession FROM sec_filings WHERE {_VISIBLE} "
         f"AND (CAST(actor_cik AS TEXT) IN (SELECT cik FROM wanted) OR {evidence})",
-        (json.dumps(ciks), *FORMS, known_at, known_at, known_at),
+        (json.dumps(ciks), *FORMS, known_at, known_at, known_at, *hints),
     )
     return [row["accession"] for row in rows]
 

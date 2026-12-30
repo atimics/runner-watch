@@ -47,21 +47,23 @@ def _seed(db):
     )
 
 
-def _assert_candidates(db):
+def _assert_candidates(db, *, small=False):
     _seed(db)
-    ciks = [str(i) for i in range(101, 202)]
+    ciks = ["101", "201"] if small else [str(i) for i in range(101, 202)]
     matches = cluster._candidate_accessions(db, ciks, "2026-02-01")
     assert sorted(matches) == ["joint", "legacy", "stake"]
 
 
-def test_sqlite_matches_joint_and_stake_reporters_in_one_pass():
+@pytest.mark.parametrize("small", [True, False])
+def test_sqlite_matches_joint_and_stake_reporters_in_one_pass(small):
     with closing(sqlite3.connect(":memory:")) as raw:
         calls = []
         raw.set_trace_callback(calls.append)
-        _assert_candidates(DatabaseConnection(raw, "sqlite"))
+        _assert_candidates(DatabaseConnection(raw, "sqlite"), small=small)
         queries = [sql for sql in calls if "FROM sec_filings" in sql]
         assert len(queries) == 1
         assert " LIKE " not in queries[0]
+        assert ("instr(" in queries[0]) is small
 
 
 def test_postgres_binds_one_reporter_set():
@@ -79,13 +81,14 @@ def test_postgres_binds_one_reporter_set():
 
 
 @pytest.mark.skipif(not os.getenv("TRADING_TEST_DATABASE_URL"), reason="needs PostgreSQL")
-def test_postgres_matches_joint_and_stake_reporters():
+@pytest.mark.parametrize("small", [True, False])
+def test_postgres_matches_joint_and_stake_reporters(small):
     import psycopg
 
     url = os.environ["TRADING_TEST_DATABASE_URL"]
     assert urlsplit(url).hostname in {"localhost", "127.0.0.1"}
     with psycopg.connect(url) as raw:
-        _assert_candidates(DatabaseConnection(raw, "postgres"))
+        _assert_candidates(DatabaseConnection(raw, "postgres"), small=small)
 
 
 def test_filing_parsing_releases_checkout(monkeypatch):
