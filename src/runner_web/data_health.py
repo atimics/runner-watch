@@ -29,7 +29,12 @@ def _timestamp(value: Any) -> datetime | None:
 
 @lru_cache(maxsize=3)
 def _calendar(year: int) -> Any:
-    return exchange_calendars.get_calendar("XNYS", start=f"{year}-01-01", end=f"{year}-12-31")
+    # is_session() raises outside the first/last actual trading sessions, not
+    # the requested date range. Include adjacent months so New Year's holidays
+    # and weekends at either year boundary are still within the calendar.
+    return exchange_calendars.get_calendar(
+        "XNYS", start=f"{year - 1}-12-01", end=f"{year + 1}-01-31"
+    )
 
 
 def _market_window(at: datetime) -> tuple[datetime, datetime] | None:
