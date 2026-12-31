@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
@@ -164,6 +165,24 @@ def test_the_board_renders_every_view_on_one_screen(
 
     assert response.status_code == 200
     assert f"<title>{title}</title>" in response.text
+
+
+@pytest.mark.parametrize("path", ["/", "/?view=map", "/?view=calls"])
+def test_stock_board_renders_after_new_years_eve_close(board_client, monkeypatch, path):
+    from runner_web import market_screens
+
+    class NewYearsEve(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 31, 21, 8, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(market_screens, "datetime", NewYearsEve)
+    monkeypatch.setattr(
+        web_main, "_public_screen_data", lambda kind, key, build, **options: build()
+    )
+    response = board_client.get(path)
+    assert response.status_code == 200
+    assert "<title>Stocks · RATi</title>" in response.text
 
 
 def test_stock_board_reuses_the_prebuilt_public_screen(board_client, monkeypatch) -> None:

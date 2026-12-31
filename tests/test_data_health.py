@@ -6,7 +6,14 @@ import pytest
 from starlette.requests import Request
 
 from runner_web import db, operations
-from runner_web.data_health import data_health, quote_health, sports_health
+from runner_web.data_health import (
+    data_health,
+    quote_health,
+    recent_stock_closes,
+    sports_health,
+    stock_session_open_for_day,
+    stock_settlement_close,
+)
 from runner_web.db import connection, init_db
 from tests.test_ranker import _seed_ranker_data
 
@@ -60,6 +67,37 @@ def test_invalid_quotes_cannot_make_the_feed_healthy(quote) -> None:
 )
 def test_closed_sessions_allow_idle_market_data(timestamp: str) -> None:
     assert quote_health([], datetime.fromisoformat(timestamp))["status"] == "idle"
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "expected"),
+    [
+        ("2026-12-31T20:59:00Z", "2026-12-31T21:00:00Z"),
+        ("2026-12-31T21:00:00Z", "2027-01-04T21:00:00Z"),
+        ("2026-12-31T21:08:00Z", "2027-01-04T21:00:00Z"),
+        ("2027-01-01T17:00:00Z", "2027-01-04T21:00:00Z"),
+        ("2023-12-29T22:00:00Z", "2024-01-02T21:00:00Z"),
+    ],
+)
+def test_stock_settlement_across_calendar_year_boundary(timestamp, expected):
+    assert stock_settlement_close(datetime.fromisoformat(timestamp)) == datetime.fromisoformat(
+        expected
+    )
+
+
+@pytest.mark.parametrize("day", ["2027-01-01", "2023-12-31"])
+def test_boundary_non_sessions_are_recognized_as_closed(day):
+    assert stock_session_open_for_day(day) is None
+    assert quote_health([], datetime.fromisoformat(day + "T17:00:00Z"))["status"] == "idle"
+
+
+def test_recent_closes_cross_calendar_year_boundary():
+    at = datetime(2027, 1, 1, 17, tzinfo=UTC)
+    closes = recent_stock_closes(at, count=2)
+    assert [close.isoformat() for _, close in closes] == [
+        "2026-12-31T21:00:00+00:00",
+        "2026-12-30T21:00:00+00:00",
+    ]
 
 
 def test_opening_grace_tracks_daylight_saving_time() -> None:
