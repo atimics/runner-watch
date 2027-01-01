@@ -8,6 +8,23 @@ The public product runs at <https://runners.rati.chat> and
 <https://sports.rati.chat>. A desktop client (`desktop/`) ships the local
 scanner and can attach to the service through a signed node identity.
 
+## How to check an AI forecast
+
+A forecast only means something if you can reconstruct what the model knew at
+the time. Follow one call from inference to the public scorecard.
+
+- **Choose where inference runs.** The [router](src/runner_web/llm_routing.py)
+  checks the user's connector before dispatch. When a local connector goes
+  offline, [routing tests](tests/test_llm_routing.py) show which settings allow
+  a managed fallback and which must stop the job.
+- **Freeze the evidence.** The [evaluator](src/runner_web/flash_evaluations.py)
+  records the starting price, tracks prompt and policy versions, then scores
+  settled calls against a baseline. The scorecard includes coverage, a Brier
+  score and a 95% interval for the hit rate.
+- **Account for exceptions.** [Scoring tests](tests/test_flash_evaluations.py)
+  cover missing prices, reverse splits and corrections that preserve the
+  previous result.
+
 ## What runs where
 
 | Process | Entry point | Role |
